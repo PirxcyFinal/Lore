@@ -247,6 +247,10 @@ pub enum Icon {
     Edit,
     /// An arrow down into a tray: how often it has been added.
     Download,
+    /// Two arrows that point away from each other: snap tap, between two keys that oppose each other.
+    Snap,
+    /// A keyboard: show or hide the one under the library.
+    Keys,
 }
 
 /// Draws an icon about 13 points across, centred on `at`, all in one stroke weight. `drawn` 0 to 1 is how much
@@ -308,6 +312,20 @@ pub fn paint_icon(ui: &Ui, at: Pos2, icon: Icon, ink: Color32, drawn: f32) {
         Icon::Switch => {
             painter.rect_stroke(Rect::from_center_size(at, vec2(13.0, 8.0)), 4.0, stroke, StrokeKind::Middle);
             painter.circle_filled(at + vec2(2.5, 0.0), 1.9, ink);
+        }
+        Icon::Snap => {
+            for (y, way) in [(-3.0, 1.0), (3.0, -1.0)] {
+                line((-5.5, y), (5.5, y));
+                line((5.5 * way, y), (2.5 * way, y - 2.6));
+                line((5.5 * way, y), (2.5 * way, y + 2.6));
+            }
+        }
+        Icon::Keys => {
+            painter.rect_stroke(Rect::from_center_size(at, vec2(14.0, 10.0)), 2.5, stroke, StrokeKind::Middle);
+            for x in [-3.6, 0.0, 3.6] {
+                painter.circle_filled(at + vec2(x, -1.6), 0.9, ink);
+            }
+            line((-3.0, 2.0), (3.0, 2.0));
         }
         Icon::Download => {
             line((0.0, -6.0), (0.0, 2.0));
@@ -417,6 +435,20 @@ fn paint_key(painter: &egui::Painter, rect: Rect, text: &str, down: f32, lit: f3
     painter.rect_filled(cap, 6.0, RAISED_LIT.lerp_to_gamma(PAPER, lit));
     // The letters turn black once the cap is more white than grey.
     painter.text(cap.center(), Align2::CENTER_CENTER, text, FontId::proportional(KEY_TEXT), if lit > 0.5 { GROUND } else { INK });
+}
+
+/// A key on the picture of the keyboard, standing `tall` points off the board: its sides show under the cap, and
+/// its shadow under those. `down` and `lit` are as for any key, and `size` is that of its letters.
+pub fn paint_cap(painter: &egui::Painter, rect: Rect, text: &str, size: f32, tall: f32, down: f32, lit: f32) {
+    let face = RAISED_LIT.lerp_to_gamma(PAPER, lit);
+    painter.rect_filled(rect.translate(vec2(0.0, 2.0)), 5.0, Color32::from_black_alpha(150));
+    // The sides are the cap's own colour in shade.
+    painter.rect_filled(rect, 5.0, face.lerp_to_gamma(Color32::BLACK, 0.55));
+    let cap = Rect::from_min_max(rect.min + vec2(0.0, tall * down), rect.max - vec2(0.0, tall * (1.0 - down)));
+    painter.rect_filled(cap, 5.0, face);
+    // Light catches its top edge.
+    painter.hline(cap.x_range().shrink(4.0), cap.top() + 0.5, Stroke::new(1.0_f32, Color32::from_white_alpha(26)));
+    painter.text(cap.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), if lit > 0.5 { GROUND } else { INK });
 }
 
 /// A key cap that can be pressed, for the key that fires a macro. While `waiting` for the new key its outline

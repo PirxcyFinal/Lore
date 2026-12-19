@@ -54,6 +54,9 @@ struct Shared {
     on: AtomicBool,
     quit: AtomicBool,
     blocked: AtomicBool,
+    /// Whether macros stop while the player types in Roblox's chat, and whether they are typing in it now.
+    chat: AtomicBool,
+    chatting: AtomicBool,
     capture: Mutex<Capture>,
     record: Mutex<Record>,
     /// Macros switched on or off with their on/off key since the window last asked: where each is in the list
@@ -76,6 +79,8 @@ impl Engine {
             on: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
+            chat: AtomicBool::new(false),
+            chatting: AtomicBool::new(false),
             capture: Mutex::new(Capture::Idle),
             record: Mutex::new(Record::Off),
             switched: Mutex::default(),
@@ -101,6 +106,17 @@ impl Engine {
 
     pub fn set_on(&self, on: bool) {
         self.shared.on.store(on, Relaxed);
+    }
+
+    /// Whether to stop every macro while the player types in Roblox's chat: from a press of / in the game until
+    /// Enter or Escape.
+    pub fn set_chat(&self, watch: bool) {
+        self.shared.chat.store(watch, Relaxed);
+    }
+
+    /// Whether the player is taken to be typing in the chat now.
+    pub fn chatting(&self) -> bool {
+        self.shared.chatting.load(Relaxed)
     }
 
     /// True when the system will not let Lore read input: no Accessibility permission on a Mac, no X display on Linux.
@@ -225,6 +241,9 @@ mod hook {
     pub static DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
     /// What enigo writes on every event it sends.
     const OURS: usize = enigo::EVENT_MARKER as usize;
+    /// Whether Windows agreed to send raw input, for the test that it does.
+    #[cfg(test)]
+    static HEARD: AtomicBool = AtomicBool::new(false);
 
     #[repr(C)]
     struct Key {
@@ -247,8 +266,50 @@ mod hook {
 
     type Proc = unsafe extern "system" fn(i32, usize, isize) -> isize;
 
+    /// What raw input is asked for: the keyboard, sent to a window of Lore's whatever is in front.
+    #[repr(C)]
+    struct Device {
+        page: u16,
+        usage: u16,
+        flags: u32,
+        target: isize,
+    }
+
+    /// One key event as raw input hands it over: its header, then the key.
+    #[repr(C)]
+    struct Raw {
+        kind: u32,
+        size: u32,
+        device: isize,
+        w: usize,
+        make: u16,
+        flags: u16,
+        reserved: u16,
+        vk: u16,
+        message: u32,
+        extra: u32,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
+        #[allow(clippy::too_many_arguments)]
+        fn CreateWindowExW(
+            ex: u32,
+            class: *const u16,
+            name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            parent: isize,
+            menu: isize,
+            module: isize,
+            param: *const std::ffi::c_void,
+        ) -> isize;
+        fn RegisterRawInputDevices(devices: *const Device, count: u32, size: u32) -> i32;
+        fn GetRawInputData(input: isize, command: u32, data: *mut Raw, size: *mut u32, header: u32) -> u32;
+        fn DefWindowProcW(window: isize, message: u32, w: usize, l: isize) -> isize;
         fn SetWindowsHookExW(kind: i32, hook: Proc, module: isize, thread: u32) -> isize;
         fn CallNextHookEx(hook: isize, code: i32, w: usize, l: isize) -> isize;
         // The message is never read: room for one (48 bytes on 64-bit Windows) is all it needs.
@@ -284,6 +345,40 @@ mod hook {
         unsafe { CallNextHookEx(0, code, w, l) }
     }
 
+    /// A key event from raw input, as the key code the hook would give and whether it went down. Raw input names
+    /// Shift, Ctrl and Alt without their side, which is in the key's make code or its extended flag.
+    fn raw_key(make: u16, flags: u16, vk: u16) -> Option<(usize, bool)> {
+        let extended = flags & 2 != 0;
+        let vk = match vk {
+            0x10 if make == 0x36 => 0xA1,
+            0x10 => 0xA0,
+            0x11 => 0xA2 + usize::from(extended),
+            0x12 => 0xA4 + usize::from(extended),
+            // 255 pads out the longer codes of Pause and Print Screen; it is no key.
+            0 | 0xFF.. => return None,
+            other => other as usize,
+        };
+        // The first flag is set when the key is going up.
+        Some((vk, flags & 1 == 0))
+    }
+
+    /// Takes one raw input event into the table. The hook is passed by while a window that reads raw input itself
+    /// (Roblox, or Lore's own) is in front; raw input comes whatever is in front, and names the keyboard each key
+    /// came from, which a key sent by a program (Lore's own among them) has none of.
+    fn hear(input: isize) {
+        let mut event = Raw { kind: 0, size: 0, device: 0, w: 0, make: 0, flags: 0, reserved: 0, vk: 0, message: 0, extra: 0 };
+        let mut size = size_of::<Raw>() as u32;
+        // 0x10000003 asks for the whole event; 24 bytes of it are the header. Kind 1 is a keyboard.
+        let read = unsafe { GetRawInputData(input, 0x1000_0003, &mut event, &mut size, 24) } != u32::MAX;
+        if read
+            && event.kind == 1
+            && event.device != 0
+            && let Some((vk, down)) = raw_key(event.make, event.flags, event.vk)
+        {
+            DOWN[vk].store(down, Relaxed);
+        }
+    }
+
     /// Sets the hooks, once, on a thread of their own that does nothing else: Windows calls them from that
     /// thread's message loop and drops a hook that keeps it waiting. Whether they are in place.
     pub fn start() -> bool {
@@ -295,8 +390,23 @@ mod hook {
                 // 13 is the keyboard's low-level hook, 14 the mouse's.
                 let set = unsafe { SetWindowsHookExW(13, key, module, 0) != 0 && SetWindowsHookExW(14, pointer, module, 0) != 0 };
                 let _ = tell.send(set);
+                // A window nobody sees (a child of -3, the message-only parent), for raw input to be sent to. Lore's
+                // own window has asked for the keyboard's too; a program gets one such window, and this takes it
+                // over, which that window does not miss. 0x100 asks for keys whatever is in front.
+                let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+                let sink = unsafe { CreateWindowExW(0, class.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, -3, 0, module, std::ptr::null()) };
+                let keyboard = Device { page: 1, usage: 6, flags: 0x100, target: sink };
+                let heard = sink != 0 && unsafe { RegisterRawInputDevices(&keyboard, 1, size_of::<Device>() as u32) } != 0;
+                #[cfg(test)]
+                HEARD.store(heard, Relaxed);
                 let mut message = [0usize; 8];
-                while set && unsafe { GetMessageW(&mut message, 0, 0, 0) } > 0 {}
+                while (set || heard) && unsafe { GetMessageW(&mut message, 0, 0, 0) } > 0 {
+                    // A message is its window, what it is (255 for raw input), and two numbers.
+                    if message[1] as u32 == 0xFF {
+                        hear(message[3] as isize);
+                        unsafe { DefWindowProcW(message[0] as isize, 0xFF, message[2], message[3] as isize) };
+                    }
+                }
             });
             told.recv().unwrap_or(false)
         })
@@ -308,6 +418,17 @@ mod hook {
 
         /// The tests here share the table of what is held, so they take turns.
         static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        #[test]
+        fn raw_input_names_the_side_of_shift_ctrl_and_alt() {
+            // Make code, flags (1 going up, 2 extended), key code.
+            assert_eq!(raw_key(0x1E, 0, 0x41), Some((0x41, true)));
+            assert_eq!(raw_key(0x1E, 1, 0x41), Some((0x41, false)));
+            assert_eq!((raw_key(0x2A, 0, 0x10), raw_key(0x36, 1, 0x10)), (Some((0xA0, true)), Some((0xA1, false))));
+            assert_eq!((raw_key(0x1D, 0, 0x11), raw_key(0x1D, 2, 0x11)), (Some((0xA2, true)), Some((0xA3, true))));
+            assert_eq!((raw_key(0x38, 1, 0x12), raw_key(0x38, 3, 0x12)), (Some((0xA4, false)), Some((0xA5, false))));
+            assert_eq!((raw_key(0x2A, 2, 0xFF), raw_key(0, 0, 0)), (None, None));
+        }
 
         /// An arrow key, which Lore only reads, is taken as the key that starts a macro, and so is a left click
         /// once it has been held. Handed to the hooks as Windows would; nothing is pressed.
@@ -346,6 +467,31 @@ mod hook {
                 early == Capture::Waiting && engine.captured() == Capture::Got(left)
             });
             assert!(picked, "the held click was never taken");
+        }
+
+        /// With chat detection on, / opens the chat, where macros stop, and Enter or Escape closes it. Handed to the
+        /// hooks as Windows would; nothing is pressed.
+        #[test]
+        fn the_chat_is_open_from_a_slash_until_enter_or_escape() {
+            use crate::engine::Engine;
+            let _turn = TURN.lock();
+            let nap = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+            let tap = |vk| {
+                for flags in [0, 0x80] {
+                    unsafe { key(0, 0x100, &Key { vk, scan: 0, flags, time: 0, extra: 0 } as *const Key as isize) };
+                    nap(40);
+                }
+            };
+            let engine = Engine::start();
+            nap(100);
+            assert!(HEARD.load(Relaxed), "Windows would not send raw input");
+            // Switched off, a slash means nothing.
+            tap(0xBF);
+            assert!(!engine.chatting());
+            engine.set_chat(true);
+            // A slash opens it, typing leaves it open, Enter closes it; and Escape closes it too.
+            let open: Vec<bool> = [0xBF, 0x41, 0x0D, 0xBF, 0x1B].into_iter().map(|vk| (tap(vk), engine.chatting()).1).collect();
+            assert_eq!(open, [true, true, false, true, false]);
         }
 
         /// A macro's on/off key switches it off and on again, and the window is told each time. Handed to the
@@ -589,14 +735,69 @@ enum Act {
     Find(look::Picture),
 }
 
-/// How long between two looks at the screen for a picture, and how long the pointer rests on one before and
-/// during its click, for the game to take it in.
+/// How long between two looks at the game for a picture, and between the look that finds it and the one that
+/// makes sure it is staying where it is.
 const LOOK: Duration = Duration::from_millis(100);
-const SETTLE: Duration = Duration::from_millis(30);
+const STILL: Duration = Duration::from_millis(60);
+/// How far apart two notches of the mouse wheel are sent. Sent all at once, some of them went missing in Roblox,
+/// which looks to take one notch a frame. This is a frame at 33 a second, with room to spare at 60.
+const NOTCH: Duration = Duration::from_millis(30);
+/// The pointer goes to a picture in this many steps, this far apart, as a hand takes it there. Sent there in one
+/// jump, Roblox clicked where the pointer had been.
+const GLIDE: (i32, Duration) = (10, Duration::from_millis(10));
+/// How long the pointer rests on a picture before its click, for the game to take in that it is there, and how
+/// long the click is held.
+const ARRIVE: Duration = Duration::from_millis(120);
+const HOLD: Duration = Duration::from_millis(50);
+
+/// Snap tap on a pair of keys that oppose each other, such as A and D.
+struct Snap {
+    keys: [Input; 2],
+    was: [bool; 2],
+    /// Which of the two the player pressed last.
+    last: usize,
+    /// The one Lore has let go for the player, who still holds it.
+    lifted: Option<usize>,
+}
+
+impl Snap {
+    fn new(keys: [Input; 2]) -> Snap {
+        Snap { keys, was: [false; 2], last: 0, lifted: None }
+    }
+
+    /// Given which of the two the player holds now, the key to press or let go for them, if any.
+    fn tick(&mut self, down: [bool; 2]) -> Option<(Input, Direction)> {
+        if let Some(pressed) = (0..2).find(|&k| down[k] && !self.was[k]) {
+            self.last = pressed;
+        }
+        self.was = down;
+        let loser = 1 - self.last;
+        match self.lifted {
+            // Both held: the one pressed first is let go. A key Lore let go earlier and the player has pressed
+            // again is down by their own press, so it is the other's turn.
+            lifted if down == [true, true] && lifted != Some(loser) => {
+                self.lifted = Some(loser);
+                Some((self.keys[loser], Direction::Release))
+            }
+            // The winner was let go and the other is still held: that one goes back down.
+            Some(k) if down[k] && !down[1 - k] => {
+                self.lifted = None;
+                Some((self.keys[k], Direction::Press))
+            }
+            Some(k) if !down[k] => {
+                self.lifted = None;
+                None
+            }
+            _ => None,
+        }
+    }
+}
 
 /// One watched macro.
 struct Slot {
+    /// For snap tap, which nothing starts, the first of its two keys stands in.
     trigger: Input,
+    snap: Option<Snap>,
     mode: Mode,
     acts: Arc<[Act]>,
     /// The least time between two of its presses, from its input limit.
@@ -623,8 +824,13 @@ impl Slot {
             Step::Image(png) => look::Picture::read(png).ok().map(Act::Find),
         });
         let switch = if m.switch.is_empty() { None } else { Some(Input::named(&m.switch)?) };
+        let snap = m.snap();
         Some(Slot {
-            trigger: Input::named(&m.trigger)?,
+            trigger: match snap {
+                Some(pair) => pair.0,
+                None => Input::named(&m.trigger)?,
+            },
+            snap: snap.map(|(one, other)| Snap::new([one, other])),
             mode: m.mode,
             acts: acts.collect::<Option<_>>()?,
             gap: (m.limit > 0).then(|| Duration::from_secs(1) / m.limit as u32),
@@ -666,6 +872,11 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
     let mut seen: Option<Vec<bool>> = None;
     // While a key is awaited: the left or right click being held, and since when.
     let mut clicking: Option<(Input, Instant)> = None;
+    // The keys that open and close Roblox's chat, whether each was down a tick ago, and whether it is open.
+    let chat_keys = ["Slash", "Enter", "Escape"].map(Input::named);
+    let (mut chat_was, mut chatting) = ([false; 3], false);
+    // What presses and lets go of keys for snap tap. Made on first use.
+    let mut hands: Option<Enigo> = None;
     #[cfg(windows)]
     let mut front = front::Front::default();
     while !shared.quit.load(Relaxed) {
@@ -687,8 +898,24 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
         let playing = cfg!(test) || front.roblox();
         #[cfg(not(windows))]
         let playing = true;
-        if capturing || recording || !playing || !shared.on.load(Relaxed) {
-            slots.iter().for_each(|s| s.stop.store(true, Relaxed));
+        // The chat opens on / while the game is in front, and closes on Enter or Escape. A click outside it closes
+        // it too, which Lore cannot see: macros then stay stopped until one of those two keys.
+        if !shared.chat.load(Relaxed) {
+            chatting = false;
+        } else if playing && !capturing && !recording {
+            reader.refresh();
+            let down = chat_keys.map(|key| key.is_some_and(|key| reader.is_held(key)));
+            let pressed = |k: usize| down[k] && !chat_was[k];
+            chatting = if pressed(1) || pressed(2) { false } else { chatting || pressed(0) };
+            chat_was = down;
+        }
+        shared.chatting.store(chatting, Relaxed);
+        if capturing || recording || !playing || chatting || !shared.on.load(Relaxed) {
+            for slot in &mut slots {
+                slot.stop.store(true, Relaxed);
+                // A key let go for the player is theirs again once they press it; nothing is owed.
+                slot.snap = slot.snap.take().map(|snap| Snap::new(snap.keys));
+            }
         }
         if recording && !capturing {
             reader.refresh();
@@ -729,7 +956,7 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
             continue;
         }
         (seen, clicking) = (None, None);
-        if slots.is_empty() || !playing || !shared.on.load(Relaxed) {
+        if slots.is_empty() || !playing || chatting || !shared.on.load(Relaxed) {
             continue;
         }
         reader.refresh();
@@ -747,6 +974,18 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
             }
             if !slot.on {
                 slot.was_down = is_down(slot.trigger);
+                slot.snap = slot.snap.take().map(|snap| Snap::new(snap.keys));
+                continue;
+            }
+            if let Some(snap) = &mut slot.snap {
+                // Only what the player holds counts here, never what Lore pressed or let go for them.
+                let held = snap.keys.map(|key| reader.is_down(key));
+                if let Some((key, direction)) = snap.tick(held) {
+                    hands = hands.or_else(|| Enigo::new(&Settings::default()).ok());
+                    if let Some(hands) = &mut hands {
+                        send(hands, key, direction);
+                    }
+                }
                 continue;
             }
             let down = is_down(slot.trigger);
@@ -822,26 +1061,44 @@ fn run(acts: &[Act], repeat: bool, gap: Option<Duration>, stop: &AtomicBool) {
                 }
                 &Act::Scroll(notches) => {
                     // A notch at a time, as a wheel turns: a game may count each turn once, however far it says it went.
-                    for _ in 0..notches.abs() {
+                    for notch in 0..notches.abs() {
+                        if notch > 0 && !rest(Instant::now() + NOTCH, stop) {
+                            break 'run;
+                        }
                         let _ = enigo.scroll(notches.signum(), Axis::Vertical);
                     }
                 }
                 Act::Find(picture) => {
-                    // It looks again every so often, until the picture is there or the macro is stopped.
+                    // It looks again every so often, until the picture is there or the macro is stopped. It has to be
+                    // in the same place twice running: a button still sliding or fading in is not gone for early.
+                    let mut before: Option<(usize, usize)> = None;
                     let (x, y) = loop {
-                        if let Some(at) = look::screen().and_then(|screen| picture.find(&screen)) {
-                            break at;
+                        let found = look::game().and_then(|(game, left, top)| picture.find(&game).map(|(x, y)| (x + left, y + top)));
+                        if let (Some(now), Some(before)) = (found, before)
+                            && now.0.abs_diff(before.0) <= 2
+                            && now.1.abs_diff(before.1) <= 2
+                        {
+                            break now;
                         }
-                        if !rest(Instant::now() + LOOK, stop) {
+                        before = found;
+                        if !rest(Instant::now() + if found.is_some() { STILL } else { LOOK }, stop) {
                             break 'run;
                         }
                     };
-                    let _ = enigo.move_mouse(x as i32, y as i32, Coordinate::Abs);
-                    // Roblox goes on taking a pointer that jumped to be where it was until it moves.
+                    let (x, y) = (x as i32, y as i32);
+                    let (from_x, from_y) = enigo.location().unwrap_or((x, y));
+                    for step in 1..=GLIDE.0 {
+                        let _ = enigo.move_mouse(from_x + (x - from_x) * step / GLIDE.0, from_y + (y - from_y) * step / GLIDE.0, Coordinate::Abs);
+                        thread::sleep(GLIDE.1);
+                    }
+                    // A nudge there and back, as Roblox goes by the pointer moving, not by where it was put.
                     let _ = enigo.move_mouse(1, 0, Coordinate::Rel);
-                    thread::sleep(SETTLE);
+                    let _ = enigo.move_mouse(-1, 0, Coordinate::Rel);
+                    if !rest(Instant::now() + ARRIVE, stop) {
+                        break 'run;
+                    }
                     send(&mut enigo, Input::Mouse(0), Direction::Press);
-                    thread::sleep(SETTLE);
+                    thread::sleep(HOLD);
                     send(&mut enigo, Input::Mouse(0), Direction::Release);
                 }
             }
@@ -858,6 +1115,21 @@ fn run(acts: &[Act], repeat: bool, gap: Option<Duration>, stop: &AtomicBool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snap_tap_lets_the_key_pressed_last_win() {
+        let (a, d) = (Input::named("A").unwrap(), Input::named("D").unwrap());
+        let mut snap = Snap::new([a, d]);
+        let mut sent = |a_held, d_held| snap.tick([a_held, d_held]).map(|(key, way)| (key.name(), way == Direction::Press));
+        // A alone, then D as well: A is let go, once.
+        assert_eq!((sent(true, false), sent(true, true), sent(true, true)), (None, Some(("A", false)), None));
+        // D goes up with A still held: A goes back down.
+        assert_eq!((sent(true, false), sent(true, false)), (Some(("A", true)), None));
+        // D again, then A is let go by the player and pressed afresh: now A wins and D is let go.
+        assert_eq!((sent(true, true), sent(false, true), sent(true, true)), (Some(("A", false)), None, Some(("D", false))));
+        // Both up: nothing is owed.
+        assert_eq!((sent(false, false), sent(false, true), sent(false, false)), (None, None, None));
+    }
 
     /// The whole loop against the real system: `cargo test -- --ignored`.
     #[test]

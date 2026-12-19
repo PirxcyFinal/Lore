@@ -56,6 +56,12 @@ pub struct Shot {
     pub seconds: f32,
     /// Where to pretend the pointer is, so a picture can show something pointed at.
     pub hover: Option<egui::Pos2>,
+    /// Where to pretend it drags to from there, pressed, over the second that ends half a second before the
+    /// picture; and whether it lets go once there, or is still holding on in the picture. To the same place and
+    /// letting go, it is a click.
+    pub drag: Option<(egui::Pos2, bool)>,
+    /// Whether the pretended button is down.
+    pub held: bool,
 }
 
 /// Opens the window, with `open` (a `.lore` file) added to the library, unless a window is open already: then
@@ -97,6 +103,10 @@ struct Saved {
     login: Option<Login>,
     /// Whether closing the window keeps Lore in the system tray, with its macros on.
     tray: bool,
+    /// Whether macros stop while the player types in Roblox's chat.
+    chat: bool,
+    /// Whether the keyboard is drawn under the library.
+    keyboard: bool,
 }
 
 impl Default for Saved {
@@ -111,6 +121,8 @@ impl Default for Saved {
             seen: String::new(),
             login: None,
             tray: false,
+            chat: false,
+            keyboard: true,
         }
     }
 }
@@ -185,6 +197,10 @@ struct App {
     side_width: f32,
     /// The Discovery macro open in the overlay, and when it opened.
     detail: Option<(Macro, f64)>,
+    /// The step being dragged to another place in the maker: where it is now, and how far into it it was taken hold of.
+    carrying: Option<(usize, f32)>,
+    /// Where each step in the maker is drawn, from the left of their row: a step travels to its place from here.
+    step_at: Vec<f32>,
 }
 
 /// The order Discovery's macros are in.
@@ -405,6 +421,8 @@ impl App {
             binds: Vec::new(),
             easy_slide: None,
             side_width: SIDE_WIDTH,
+            carrying: None,
+            step_at: Vec::new(),
             notice_from: None,
             asking,
             opened,
@@ -443,6 +461,7 @@ impl App {
     /// whose keys cannot be worked out is left out; its row says why.
     fn sync(&self) {
         self.engine.set_on(self.saved.on);
+        self.engine.set_chat(self.saved.chat);
         // Those off go too when they have an on/off key, for the engine to watch it.
         let run = self.saved.macros.iter().enumerate().filter(|(_, m)| (m.enabled || !m.switch.is_empty()) && self.ready());
         let (sent, run): (Vec<usize>, Vec<Macro>) = run.filter_map(|(i, m)| Some((i, m.runnable(&self.binds).ok()?))).unzip();
@@ -714,33 +733,38 @@ impl App {
                 self.engine.end_capture();
                 self.binding = None;
                 // The new macro's keys are checked with the rest of it, when it is kept.
-                let i = match target {
-                    Target::Row(i) => i,
-                    Target::Draft => return self.draft().trigger = input.name().into(),
-                    Target::Switch => return self.draft().switch = input.name().into(),
-                };
-                let Some(m) = self.saved.macros.get_mut(i) else { return };
-                let before = std::mem::replace(&mut m.trigger, input.name().into());
-                match m.check() {
-                    // Its first key: it was asked for as it was added or switched on, so on it goes.
-                    Ok(()) if before.is_empty() => {
-                        m.enabled = true;
-                        let said = format!("{} is on, and starts with {}.", m.name, m.trigger);
-                        let off = one_per_key(&mut self.saved.macros, i);
-                        self.say(ctx, off.map_or(said.clone(), |off| format!("{said} {off}")), false);
-                        self.sync();
-                    }
-                    Ok(()) => {
-                        if let Some(off) = one_per_key(&mut self.saved.macros, i) {
-                            self.say(ctx, off, false);
-                        }
-                        self.sync();
-                    }
-                    Err(why) => {
-                        m.trigger = before;
-                        self.say(ctx, why, true);
-                    }
+                match target {
+                    Target::Row(i) => self.set_key(ctx, i, input),
+                    Target::Draft => self.draft().trigger = input.name().into(),
+                    Target::Switch => self.draft().switch = input.name().into(),
                 }
+            }
+        }
+    }
+
+    /// Gives macro `i` in the library the key that starts it: one pressed when asked for, or one the macro was
+    /// dragged onto.
+    fn set_key(&mut self, ctx: &egui::Context, i: usize, input: Input) {
+        let Some(m) = self.saved.macros.get_mut(i) else { return };
+        let before = std::mem::replace(&mut m.trigger, input.name().into());
+        match m.check() {
+            // Its first key: it was asked for as it was added or switched on, so on it goes.
+            Ok(()) if before.is_empty() => {
+                m.enabled = true;
+                let said = format!("{} is on, and starts with {}.", m.name, m.trigger);
+                let off = one_per_key(&mut self.saved.macros, i);
+                self.say(ctx, off.map_or(said.clone(), |off| format!("{said} {off}")), false);
+                self.sync();
+            }
+            Ok(()) => {
+                let said = format!("{} starts with {} now.", m.name, m.trigger);
+                let off = one_per_key(&mut self.saved.macros, i);
+                self.say(ctx, off.map_or(said.clone(), |off| format!("{said} {off}")), false);
+                self.sync();
+            }
+            Err(why) => {
+                m.trigger = before;
+                self.say(ctx, why, true);
             }
         }
     }
@@ -818,6 +842,8 @@ impl App {
                 ("Macros cannot run", why)
             } else if !self.ready() {
                 ("Macros waiting", "Paste your settings code first.")
+            } else if self.saved.on && self.engine.chatting() {
+                ("Macros paused", "You are typing in chat. Enter or Esc brings them back.")
             } else if self.saved.on {
                 ("Macros on", if crate::engine::ONLY_IN_ROBLOX { "They fire while Roblox is in front." } else { "Ready to fire." })
             } else {
@@ -883,10 +909,29 @@ impl App {
         let now = ui.input(|i| i.time);
         let about = match self.saved.macros.iter().filter(|m| m.enabled).count() {
             _ if self.saved.macros.is_empty() => "The macros you add are kept here.".to_owned(),
+            on if !self.saved.on => format!("All off for now. Turn them back on and the {on} that were on carry on."),
             on => format!("{on} of {} switched on. One that is on runs whenever its key is pressed.", self.saved.macros.len()),
         };
-        let mut paste = false;
-        head(ui, "Your macros", &about, |ui| paste = button(ui, Some(Icon::Paste), "Paste a macro", Kind::Plain).clicked());
+        let (mut paste, mut rest) = (false, false);
+        let (some, on, keyboard) = (!self.saved.macros.is_empty(), self.saved.on, &mut self.saved.keyboard);
+        head(ui, "Your macros", &about, |ui| {
+            paste = button(ui, Some(Icon::Paste), "Paste a macro", Kind::Plain).clicked();
+            if !some {
+                return;
+            }
+            // One press stops every macro, and the next brings back the ones that were on.
+            let (label, kind) = if on { ("Turn all off", Kind::Plain) } else { ("Turn back on", Kind::Primary) };
+            rest = button(ui, Some(Icon::Switch), label, kind).clicked();
+            let (spot, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+            let what = if *keyboard { "Hide the keyboard" } else { "Show the keyboard" };
+            if icon_button_at(ui, spot, Id::new("keyboard switch"), Icon::Keys, what).on_hover_text(what).clicked() {
+                *keyboard = !*keyboard;
+            }
+        });
+        if rest {
+            self.saved.on = !self.saved.on;
+            self.sync();
+        }
         if self.saved.macros.is_empty() {
             Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(14).inner_margin(Margin::same(22)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -915,6 +960,23 @@ impl App {
         let keys = keys(&self.saved.macros);
         let (mut changed, mut bind, mut share, mut remove, mut on) = (false, None, None, None, None);
         let (mut edit, mut publish) = (None, None);
+        // A macro taken hold of in the list is carried to a key on the keyboard under it.
+        let carried = egui::DragAndDrop::payload::<usize>(ui.ctx()).map(|i| *i);
+        let mut dropped = None;
+        if self.saved.keyboard {
+            egui::TopBottomPanel::bottom("keyboard").frame(Frame::new()).show_separator_line(false).show_inside(ui, |ui| {
+                ui.add_space(12.0);
+                Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(14).inner_margin(Margin::same(14)).show(ui, |ui| {
+                    let about = "Drag a macro onto a key to start it with that key. A white key starts a macro that is on.";
+                    ui.label(RichText::new(about).small().color(MUTED));
+                    ui.add_space(8.0);
+                    dropped = board(ui, &self.saved.macros, self.saved.on, carried.is_some());
+                });
+            });
+        }
+        // With all of them off, the list steps back.
+        let awake = 0.5 + 0.5 * glide(ui.ctx(), Id::new("awake"), f32::from(self.saved.on), f32::from(self.saved.on));
+        let draggable = self.saved.keyboard;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let (_, area) = ui.allocate_space(vec2(ui.available_width(), ROW * keys.len() as f32));
             // One panel holds every row, with a line between each two.
@@ -928,11 +990,14 @@ impl App {
                 let top = slide(ui.ctx(), keys[i].with("top"), home, home);
                 let rect = Rect::from_min_size(area.min + vec2(0.0, top), vec2(area.width(), ROW));
                 let gone = self.leaving.filter(|l| l.0 == i).map_or(0.0, |l| ((now - l.1) / LEAVE) as f32);
-                let shown = glide(ui.ctx(), keys[i].with("shown"), 0.0, 1.0) * (1.0 - gone).max(0.0);
-                let acted = row(ui, rect, keys[i], m, &self.binds, shown, self.binding == Some(Target::Row(i)));
+                let shown = glide(ui.ctx(), keys[i].with("shown"), 0.0, 1.0) * (1.0 - gone).max(0.0) * awake;
+                let acted = row(ui, rect, keys[i], m, &self.binds, shown, self.binding == Some(Target::Row(i)), draggable);
                 changed |= acted.changed;
+                if acted.drag {
+                    egui::DragAndDrop::set_payload(ui.ctx(), i);
+                }
                 // Switched on with no key to start it: it stays off and asks for one, and comes on once it has it.
-                if acted.changed && m.enabled && m.trigger.is_empty() {
+                if acted.changed && m.enabled && m.trigger.is_empty() && m.mode != Mode::Snap {
                     m.enabled = false;
                     bind = Some(i);
                 } else if acted.changed && m.enabled {
@@ -979,6 +1044,19 @@ impl App {
         }
         if changed {
             self.sync();
+        }
+        if let Some((i, input)) = dropped {
+            self.set_key(ui.ctx(), i, input);
+        }
+        // Its name goes with the pointer while it is carried.
+        if let (Some(m), Some(at)) = (carried.and_then(|i| self.saved.macros.get(i)), ui.input(|i| i.pointer.interact_pos())) {
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, Id::new("carried macro")));
+            let words = painter.layout_no_wrap(m.name.clone(), FontId::proportional(14.0), INK);
+            // Clear of the key under the pointer, which shows where it would land.
+            let plate = Rect::from_min_size(at + vec2(18.0, 22.0), words.size() + vec2(24.0, 14.0));
+            painter.rect(plate, 9.0, RAISED, Stroke::new(1.0_f32, MUTED), StrokeKind::Inside);
+            painter.galley(plate.min + vec2(12.0, 7.0), words, INK);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         }
     }
 
@@ -1073,6 +1151,7 @@ impl App {
             (None, None) => &mut self.saved.draft,
         };
         let (binds, account) = (&self.binds, self.saved.login.as_ref().map(|login| &login.name));
+        let (carrying, step_at) = (&mut self.carrying, &mut self.step_at);
         // The player's own binds first, as those are what a macro for anyone should press.
         let own = binds.iter().filter_map(|b| b.input.map(|input| (format!("@{}", b.action), format!("Your {} key ({})", b.action, input.name()))));
         let mut options: Vec<(String, String)> = own.collect();
@@ -1088,6 +1167,7 @@ impl App {
             ui.add_space(12.0);
             match draft_problem(draft, binds, !online) {
                 Some(why) => note(ui, Icon::Warning, &why, MUTED),
+                None if draft.mode == Mode::Snap => note(ui, Icon::Check, "Ready. While both keys are held, the one pressed last wins.", MUTED),
                 None => note(ui, Icon::Check, "Ready. It presses your keys, and each player's own once shared.", MUTED),
             }
             ui.add_space(8.0);
@@ -1138,9 +1218,10 @@ impl App {
                     halves[1].add(description.char_limit(200).desired_width(f32::INFINITY)).labelled_by(label.id);
                 });
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    // A Discovery macro has no key of its own: each player picks one when they add it.
-                    if !online {
+                ui.horizontal_wrapped(|ui| {
+                    // A Discovery macro has no key of its own: each player picks one when they add it. Snap tap has
+                    // none at all: it is at work whenever it is on.
+                    if !online && draft.mode != Mode::Snap {
                         ui.label(RichText::new("Fires on").color(MUTED));
                         let label = if waiting {
                             "Press a key"
@@ -1153,9 +1234,15 @@ impl App {
                         bind = key_button_at(ui, cap, Id::new("draft key"), label, waiting).clicked();
                         ui.add_space(16.0);
                     }
-                    for (mode, label) in [(Mode::Press, "Once per press"), (Mode::Hold, "While held"), (Mode::Toggle, "Start and stop")] {
-                        if chip(ui, Some(mode_icon(mode)), label, draft.mode == mode).clicked() {
+                    let modes =
+                        [(Mode::Press, "Once per press"), (Mode::Hold, "While held"), (Mode::Toggle, "Start and stop"), (Mode::Snap, "Snap tap")];
+                    for (mode, label) in modes {
+                        if chip(ui, Some(mode_icon(mode)), label, draft.mode == mode).on_hover_text(mode.says()).clicked() {
                             draft.mode = mode;
+                            // Snap tap starts from the two keys most players want it on.
+                            if mode == Mode::Snap && draft.steps.is_empty() {
+                                draft.steps = vec![Step::Tap("A".into()), Step::Tap("D".into())];
+                            }
                         }
                     }
                 });
@@ -1183,6 +1270,10 @@ impl App {
                         }
                         ui.add_space(16.0);
                     }
+                    // Snap tap presses nothing on its own, so it has no pace to keep.
+                    if draft.mode == Mode::Snap {
+                        return;
+                    }
                     let about = ui.label(RichText::new("Input limit").color(MUTED));
                     let about = about.on_hover_text(
                         "The most keys it presses a second. It holds back a macro that is faster than the game can follow, \
@@ -1200,11 +1291,13 @@ impl App {
             });
             ui.add_space(12.0);
             card(ui, |ui| {
+                let snap = draft.mode == Mode::Snap;
                 // Recording sits by the title: the ways to add a step fill the row under the steps.
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Steps").size(17.0));
+                    ui.label(RichText::new(if snap { "Keys" } else { "Steps" }).size(17.0));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if recorded.is_some() {
+                        if snap {
+                        } else if recorded.is_some() {
                             stop = button(ui, Some(Icon::Record), "Stop recording", Kind::Primary).clicked();
                         } else {
                             record = button(ui, Some(Icon::Record), "Record keys", Kind::Plain)
@@ -1213,8 +1306,13 @@ impl App {
                         }
                     });
                 });
-                let about = "They run left to right, and the wait between two steps sits in the gap. A key can be one of your binds, \
-                             so it presses whatever key each player has on it.";
+                let about = if snap {
+                    "The two keys that oppose each other, such as A and D. While you hold both, Lore lets go of the one you pressed first, \
+                     and presses it again if you are still holding it when the other comes up."
+                } else {
+                    "They run left to right, and the wait between two steps sits in the gap. Drag a step to move it. A key can be one of \
+                     your binds, so it presses whatever key each player has on it."
+                };
                 ui.label(RichText::new(about).color(MUTED));
                 ui.add_space(8.0);
                 let waits: Vec<bool> = draft.steps.iter().map(|step| matches!(step, Step::Wait(_))).collect();
@@ -1222,6 +1320,17 @@ impl App {
                 egui::ScrollArea::horizontal().id_salt("steps").show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
+                        // Where the row starts, and the pointer while its button is down: a step taken hold of goes with it.
+                        let origin = ui.cursor().left();
+                        let pointer = ui.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.primary_down()));
+                        if pointer.is_none() {
+                            *carrying = None;
+                        }
+                        if step_at.len() != waits.len() {
+                            step_at.clear();
+                        }
+                        let chase = if calm() { 1.0 } else { 1.0 - (-ui.input(|i| i.stable_dt).min(0.05) * 18.0).exp() };
+                        let mut homes: Vec<Rect> = Vec::new();
                         for (i, step) in draft.steps.iter_mut().enumerate() {
                             // Two steps with nothing between them meet at a gap that can take a wait.
                             if i > 0 && !waits[i] && !waits[i - 1] {
@@ -1237,9 +1346,45 @@ impl App {
                                 }
                             }
                             let node = if waits[i] { vec2(112.0, NODE) } else { vec2(176.0, NODE) };
-                            let (rect, all) = ui.allocate_exact_size(node, Sense::hover());
-                            let lit = glide(ui.ctx(), Id::new(("node", i)), 0.0, f32::from(all.hovered()));
-                            let mut inside = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("node", i)).layout(Layout::top_down(Align::Min)));
+                            let (home, all) = ui.allocate_exact_size(node, Sense::hover());
+                            homes.push(home);
+                            // It is drawn where it has got to on the way to its place, or where it is being carried.
+                            let slot = home.left() - origin;
+                            if step_at.len() <= i {
+                                step_at.push(slot);
+                            }
+                            let held = carrying.filter(|carried| carried.0 == i).zip(pointer);
+                            step_at[i] = match held {
+                                Some(((_, grip), at)) => at.x - grip - origin,
+                                None if (slot - step_at[i]).abs() < 0.5 => slot,
+                                None => step_at[i] + (slot - step_at[i]) * chase,
+                            };
+                            if step_at[i] != slot {
+                                ui.ctx().request_repaint();
+                            }
+                            let rect = home.translate(vec2(step_at[i] - slot, 0.0));
+                            // The whole step is the handle. Its own controls are laid over it after this, and keep their clicks.
+                            let grab = ui.interact(rect, Id::new(("grab step", i)), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab);
+                            if grab.drag_started()
+                                && let Some(at) = pointer
+                            {
+                                *carrying = Some((i, at.x - rect.left()));
+                            }
+                            let held = held.is_some();
+                            let lit = glide(ui.ctx(), Id::new(("node", i)), 0.0, f32::from(held || ui.rect_contains_pointer(rect)));
+                            let mut build = UiBuilder::new().max_rect(rect).id_salt(("node", i)).layout(Layout::top_down(Align::Min));
+                            if held {
+                                // Over its neighbours while it is carried, and the row follows it to either end.
+                                build = build.layer_id(egui::LayerId::new(egui::Order::Tooltip, Id::new("carried step")));
+                                ui.scroll_to_rect(rect, None);
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            }
+                            let mut inside = ui.new_child(build);
+                            if held {
+                                // Lifted off the row: a shadow under it, and a plate for a wait, which has none of its own.
+                                inside.painter().rect_filled(rect.translate(vec2(0.0, 5.0)), 12.0, Color32::from_black_alpha(120));
+                                inside.painter().rect(rect, 12.0, CARD, Stroke::new(1.0_f32, MUTED), StrokeKind::Inside);
+                            }
                             // A wait's buttons sit under its length; a step's in its top corner, out of the way of its key.
                             let corner =
                                 if waits[i] { pos2(rect.center().x + 13.0, rect.bottom() - 15.0) } else { rect.right_top() + vec2(-19.0, 19.0) };
@@ -1250,7 +1395,7 @@ impl App {
                                 let field = Rect::from_center_size(rect.center(), vec2(76.0, 24.0));
                                 inside.put(field, egui::DragValue::new(ms).range(0..=60_000).suffix(" ms"));
                             } else {
-                                let edge = LINE.lerp_to_gamma(MUTED, 0.6 * lit);
+                                let edge = if held { INK } else { LINE.lerp_to_gamma(MUTED, 0.6 * lit) };
                                 inside.painter().rect(rect, 12.0, WELL.lerp_to_gamma(CARD, lit), Stroke::new(1.0_f32, edge), StrokeKind::Inside);
                                 // Its place in the run, and what it does, small along the top.
                                 let number = (i + 1).to_string();
@@ -1406,10 +1551,22 @@ impl App {
                                 edit = Some(Edit::Back(i));
                             }
                         }
+                        // Carried past the middle of a neighbour, it takes the neighbour's place, and the neighbour
+                        // travels to the one it left.
+                        if let Some((from, _)) = carrying.as_mut().filter(|carried| carried.0 < homes.len()) {
+                            let middles: Vec<f32> = homes.iter().map(|home| home.center().x).collect();
+                            let to = place(origin + step_at[*from] + homes[*from].width() / 2.0, *from, &middles);
+                            draft.steps.swap(*from, to);
+                            step_at.swap(*from, to);
+                            *from = to;
+                        }
                     });
                 });
                 match edit {
-                    Some(Edit::Back(i)) => draft.steps.swap(i - 1, i),
+                    Some(Edit::Back(i)) => {
+                        draft.steps.swap(i - 1, i);
+                        step_at.swap(i - 1, i);
+                    }
                     Some(Edit::Drop(i)) => drop(draft.steps.remove(i)),
                     Some(Edit::Wait(i)) => draft.steps.insert(i, Step::Wait(20)),
                     None => {}
@@ -1447,7 +1604,7 @@ impl App {
                     });
                     ui.ctx().request_repaint();
                 }
-                if !draft.steps.is_empty() {
+                if !draft.steps.is_empty() && !snap {
                     // The steps as they will play, for as long as the pointer is on them.
                     ui.add_space(10.0);
                     let (rect, strip) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
@@ -1509,7 +1666,11 @@ impl App {
         let m = Macro { author, enabled: true, verified: false, avatar: String::new(), ..draft };
         match made {
             Made::Keep => {
-                let said = format!("Added {}. It is on, and fires on {}.", m.name, m.trigger);
+                let said = if m.trigger.is_empty() {
+                    format!("Added {}. It is on.", m.name)
+                } else {
+                    format!("Added {}. It is on, and fires on {}.", m.name, m.trigger)
+                };
                 self.saved.macros.push(m);
                 let last = self.saved.macros.len() - 1;
                 let off = one_per_key(&mut self.saved.macros, last);
@@ -1550,9 +1711,13 @@ impl App {
         // The list comes up when the page opens, or when the loader lets go of it.
         let ready = *self.list_since.get_or_insert(now.max(self.page_since));
         ui.horizontal(|ui| {
-            for (filter, label) in
-                [(None, "All"), (Some(Mode::Press), "Once per press"), (Some(Mode::Hold), "While held"), (Some(Mode::Toggle), "Start and stop")]
-            {
+            for (filter, label) in [
+                (None, "All"),
+                (Some(Mode::Press), "Once per press"),
+                (Some(Mode::Hold), "While held"),
+                (Some(Mode::Toggle), "Start and stop"),
+                (Some(Mode::Snap), "Snap tap"),
+            ] {
                 let count = self.directory.iter().filter(|m| filter.is_none_or(|mode| m.mode == mode)).count();
                 if chip(ui, filter.map(mode_icon), &format!("{label}  {count}"), self.filter == filter).clicked() {
                     self.filter = filter;
@@ -1651,10 +1816,16 @@ impl App {
         }
         // Its author's picture stays with it; what Discovery counts and lists does not.
         let avatar = m.avatar.clone();
-        self.saved.macros.push(Macro { enabled: false, trigger: String::new(), avatar, ..m.unlisted() });
+        // Snap tap has no key to ask for, so it is on from the start.
+        let snap = m.mode == Mode::Snap;
+        self.saved.macros.push(Macro { enabled: snap, trigger: String::new(), avatar, ..m.unlisted() });
         self.grew = now;
-        self.binding = Some(Target::Row(self.saved.macros.len() - 1));
-        self.engine.capture();
+        if snap {
+            self.say(ctx, format!("Added {}. It is on.", m.name), false);
+        } else {
+            self.binding = Some(Target::Row(self.saved.macros.len() - 1));
+            self.engine.capture();
+        }
         self.sync();
     }
 
@@ -1771,7 +1942,9 @@ impl App {
             ui.add_space(16.0);
             egui::Grid::new("detail facts").num_columns(2).spacing([22.0, 10.0]).show(ui, |ui| {
                 fact(ui, "Starts with");
-                if m.trigger.is_empty() {
+                if m.mode == Mode::Snap {
+                    ui.label("Nothing: it is at work whenever it is on");
+                } else if m.trigger.is_empty() {
                     ui.label("The key you choose when you add it");
                 } else {
                     let (cap, _) = ui.allocate_exact_size(vec2(key_width(ui, &m.trigger), 26.0), Sense::hover());
@@ -1890,6 +2063,16 @@ impl App {
             ui.painter().text(rect.min + vec2(18.0, 31.0), Align2::LEFT_TOP, about, FontId::proportional(13.0), MUTED);
             let switch = Rect::from_min_size(pos2(rect.right() - 56.0, rect.center().y - 11.0), vec2(38.0, 22.0));
             if toggle_at(ui, switch, Id::new("discord"), &mut self.saved.discord, "Discord status").changed() {
+                self.sync();
+            }
+            ui.add_space(10.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+            ui.painter().rect(rect, 14.0, CARD, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+            ui.painter().text(rect.min + vec2(18.0, 10.0), Align2::LEFT_TOP, "Roblox Chat detection", FontId::proportional(15.0), INK);
+            let about = "Stops every macro while you type in chat: from the / that opens it until Enter or Esc.";
+            ui.painter().text(rect.min + vec2(18.0, 31.0), Align2::LEFT_TOP, about, FontId::proportional(13.0), MUTED);
+            let switch = Rect::from_min_size(pos2(rect.right() - 56.0, rect.center().y - 11.0), vec2(38.0, 22.0));
+            if toggle_at(ui, switch, Id::new("chat"), &mut self.saved.chat, "Roblox Chat detection").changed() {
                 self.sync();
             }
             if tray::AVAILABLE {
@@ -2219,8 +2402,21 @@ impl eframe::App for App {
     }
 
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
-        if let Some(at) = self.shot.as_ref().and_then(|shot| shot.hover) {
-            input.events.push(egui::Event::PointerMoved(at));
+        let Some(shot) = &mut self.shot else { return };
+        let Some(from) = shot.hover else { return };
+        let Some((to, lets_go)) = shot.drag else { return input.events.push(egui::Event::PointerMoved(from)) };
+        let into = self.started.elapsed().as_secs_f32() - (shot.seconds - 1.5);
+        let at = from + (to - from) * into.clamp(0.0, 1.0);
+        input.events.push(egui::Event::PointerMoved(at));
+        // Going nowhere, it is a click, which has to be let go sooner to count as one.
+        let down = into >= 0.0 && !(lets_go && into > if from == to { 0.2 } else { 1.15 });
+        if std::mem::replace(&mut shot.held, down) != down {
+            input.events.push(egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: down,
+                modifiers: Default::default(),
+            });
         }
     }
 
@@ -2339,7 +2535,7 @@ fn draft_problem(m: &Macro, binds: &[Bind], runs_here: bool) -> Option<String> {
     if m.name.trim().is_empty() {
         return Some("Give it a name.".into());
     }
-    if runs_here && m.trigger.is_empty() {
+    if runs_here && m.trigger.is_empty() && m.mode != Mode::Snap {
         return Some("Pick the key that fires it.".into());
     }
     if m.steps.is_empty() {
@@ -2380,7 +2576,129 @@ fn mode_icon(mode: Mode) -> Icon {
         Mode::Press => Icon::Once,
         Mode::Hold => Icon::Repeat,
         Mode::Toggle => Icon::Switch,
+        Mode::Snap => Icon::Snap,
     }
+}
+
+/// Where a step carried along the maker's row belongs: a neighbour's place, once its middle has passed that
+/// neighbour's, or its own.
+fn place(middle: f32, from: usize, middles: &[f32]) -> usize {
+    if from > 0 && middle < middles[from - 1] {
+        from - 1
+    } else if middles.get(from + 1).is_some_and(|next| middle > *next) {
+        from + 1
+    } else {
+        from
+    }
+}
+
+/// The keyboard a row at a time: each key by the name Lore knows it by (none for a gap), what is written on it
+/// where that is something else, and how wide it is in keys. The arrows and the keys over them end each row.
+#[rustfmt::skip]
+const BOARD: [&[(&str, &str, f32)]; 6] = [
+    &[("Escape", "Esc", 1.0), ("", "", 1.0), ("F1", "", 1.0), ("F2", "", 1.0), ("F3", "", 1.0), ("F4", "", 1.0), ("", "", 0.5),
+      ("F5", "", 1.0), ("F6", "", 1.0), ("F7", "", 1.0), ("F8", "", 1.0), ("", "", 0.5), ("F9", "", 1.0), ("F10", "", 1.0), ("F11", "", 1.0),
+      ("F12", "", 1.0), ("", "", 0.5), ("PrintScreen", "Prt", 1.0), ("ScrollLock", "Scr", 1.0), ("Pause", "Pau", 1.0)],
+    &[("Grave", "`", 1.0), ("1", "", 1.0), ("2", "", 1.0), ("3", "", 1.0), ("4", "", 1.0), ("5", "", 1.0), ("6", "", 1.0), ("7", "", 1.0),
+      ("8", "", 1.0), ("9", "", 1.0), ("0", "", 1.0), ("Minus", "-", 1.0), ("Equals", "=", 1.0), ("Backspace", "Back", 2.0), ("", "", 0.5),
+      ("Insert", "Ins", 1.0), ("Home", "Hm", 1.0), ("PageUp", "PgU", 1.0)],
+    &[("Tab", "", 1.5), ("Q", "", 1.0), ("W", "", 1.0), ("E", "", 1.0), ("R", "", 1.0), ("T", "", 1.0), ("Y", "", 1.0), ("U", "", 1.0),
+      ("I", "", 1.0), ("O", "", 1.0), ("P", "", 1.0), ("LeftBracket", "[", 1.0), ("RightBracket", "]", 1.0), ("Backslash", "\\", 1.5),
+      ("", "", 0.5), ("Delete", "Del", 1.0), ("End", "", 1.0), ("PageDown", "PgD", 1.0)],
+    &[("CapsLock", "Caps", 1.75), ("A", "", 1.0), ("S", "", 1.0), ("D", "", 1.0), ("F", "", 1.0), ("G", "", 1.0), ("H", "", 1.0),
+      ("J", "", 1.0), ("K", "", 1.0), ("L", "", 1.0), ("Semicolon", ";", 1.0), ("Apostrophe", "'", 1.0), ("Enter", "", 2.25)],
+    &[("LShift", "Shift", 2.25), ("Z", "", 1.0), ("X", "", 1.0), ("C", "", 1.0), ("V", "", 1.0), ("B", "", 1.0), ("N", "", 1.0),
+      ("M", "", 1.0), ("Comma", ",", 1.0), ("Period", ".", 1.0), ("Slash", "/", 1.0), ("RShift", "Shift", 2.75), ("", "", 1.5),
+      ("Up", "", 1.0)],
+    &[("LControl", "Ctrl", 1.25), ("LWin", "Win", 1.25), ("LAlt", "Alt", 1.25), ("Space", "", 6.25), ("RAlt", "Alt", 1.25),
+      ("RWin", "Win", 1.25), ("Menu", "", 1.25), ("RControl", "Ctrl", 1.25), ("", "", 0.5), ("Left", "", 1.0), ("Down", "Dn", 1.0),
+      ("Right", "Rt", 1.0)],
+];
+
+/// The mouse beside it, each button by where it sits on the mouse and how large it is, in keys.
+const MOUSE_KEYS: [(&str, &str, [f32; 4]); 5] = [
+    ("Mouse1", "L", [0.2, 0.2, 1.0, 1.6]),
+    ("Mouse3", "M", [1.26, 0.38, 0.48, 1.1]),
+    ("Mouse2", "R", [1.8, 0.2, 1.0, 1.6]),
+    ("Mouse5", "M5", [0.2, 2.05, 0.95, 0.72]),
+    ("Mouse4", "M4", [0.2, 2.83, 0.95, 0.72]),
+];
+
+/// A picture of the keyboard and the mouse, each key standing off the board. A key that starts a macro stands
+/// taller: white while the macro is on, outlined while it is off. While a macro is `carried` from the list a key
+/// sinks under it, and the macro and the key are returned once it is let go there.
+fn board(ui: &mut Ui, macros: &[Macro], awake: bool, carried: bool) -> Option<(usize, Input)> {
+    /// How wide the keyboard, the gap and the mouse are together, in keys.
+    const WIDE: f32 = 22.1;
+    let unit = (ui.available_width() / WIDE).clamp(18.0, 36.0).floor();
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), unit * 6.0 + 4.0), Sense::hover());
+    let left = (area.center().x - unit * WIDE / 2.0).round();
+    let (at, released) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.any_released()));
+    let mut dropped = None;
+    let mut key = |rect: Rect, name: &str, label: &str| {
+        let input = Input::named(name);
+        // Escape calls off the choice of a key, so it starts nothing.
+        let takes = input.filter(|_| name != "Escape");
+        let starts: Vec<&Macro> = macros.iter().filter(|m| m.mode != Mode::Snap && m.trigger.eq_ignore_ascii_case(name)).collect();
+        // With every macro turned off for now, none of the keys is live.
+        let on = awake && starts.iter().any(|m| m.enabled);
+        let names: Vec<String> = starts.iter().map(|m| if m.enabled { m.name.clone() } else { format!("{} (off)", m.name) }).collect();
+        let said = match (takes, names.is_empty()) {
+            (None, _) => format!("{name}: a macro cannot start with this key."),
+            (Some(_), true) => format!("{name}: no macro. Drag one here to start it with this key."),
+            (Some(_), false) => format!("{name} starts {}.", names.join(" and ")),
+        };
+        let id = Id::new(("board", name));
+        let response = ui.interact(rect, id, Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+        let pointed = at.is_some_and(|at| rect.contains(at));
+        let over = carried && takes.is_some() && pointed;
+        if !carried {
+            response.on_hover_text(&said);
+        }
+        let ctx = ui.ctx();
+        let lit = glide(ctx, id.with("lit"), f32::from(on), f32::from(on));
+        let has = glide(ctx, id.with("has"), 0.0, f32::from(!starts.is_empty()));
+        let down = if calm() { 0.0 } else { glide(ctx, id.with("down"), 0.0, f32::from(over)) };
+        let hover = glide(ctx, id.with("hover"), 0.0, f32::from(pointed && takes.is_some()));
+        // A key with a macro on it stands a little taller than the rest.
+        let rect = rect.with_min_y(rect.top() - 2.0 * has);
+        let mut painter = ui.painter().clone();
+        painter.multiply_opacity(if takes.is_some() { 1.0 } else { 0.4 });
+        let size = (unit * 0.32).clamp(8.0, 12.0);
+        paint_cap(&painter, rect, label, size, 3.0 + 2.0 * has, down, lit.max(0.16 * hover).max(0.3 * f32::from(over)));
+        if has > 0.0 && lit < 1.0 {
+            painter.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, MUTED.gamma_multiply(has * (1.0 - lit))), StrokeKind::Inside);
+        }
+        if over {
+            painter.rect_stroke(rect.expand(2.0), 7.0, Stroke::new(1.5_f32, INK), StrokeKind::Outside);
+        }
+        if let (true, true, Some(input)) = (over, released, takes)
+            && let Some(i) = egui::DragAndDrop::payload::<usize>(ctx)
+        {
+            dropped = Some((*i, input));
+        }
+    };
+    for (row, keys) in BOARD.iter().enumerate() {
+        let mut x = left;
+        for &(name, label, wide) in *keys {
+            let cell = Rect::from_min_size(pos2(x, area.top() + 4.0 + row as f32 * unit), vec2(wide * unit, unit));
+            x += wide * unit;
+            if !name.is_empty() {
+                key(cell.shrink(1.5), name, if label.is_empty() { name } else { label });
+            }
+        }
+    }
+    // The mouse: its body, then its buttons on it.
+    let body = Rect::from_min_size(pos2(left + 19.1 * unit, area.top() + 4.0 + 0.6 * unit), vec2(3.0, 4.8) * unit);
+    // Squarer at the buttons than at the palm.
+    let (top, palm) = ((0.5 * unit) as u8, (1.4 * unit) as u8);
+    let round = egui::CornerRadius { nw: top, ne: top, sw: palm, se: palm };
+    ui.painter().rect(body, round, WELL, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+    for (name, label, [x, y, wide, tall]) in MOUSE_KEYS {
+        key(Rect::from_min_size(body.min + vec2(x, y) * unit, vec2(wide, tall) * unit), name, label);
+    }
+    dropped
 }
 
 /// The mark coming together with the name under it, as in the intro, in the room the page has left. `into` is
@@ -2400,8 +2718,9 @@ fn loader(ui: &mut Ui, t: f32, into: f32, what: &str) {
 }
 
 /// What was done to a row this frame: its switch changed, a new key was asked for, it is to be saved as a file,
-/// changed in the maker, published, or removed.
+/// changed in the maker, published, or removed; or it was taken hold of, to be carried to a key.
 struct Acted {
+    drag: bool,
     changed: bool,
     bind: bool,
     share: bool,
@@ -2412,10 +2731,15 @@ struct Acted {
 
 /// One macro in the library: its switch, its name, its steps, the key that fires it, and ways to share and
 /// remove it.
-fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f32, waiting: bool) -> Acted {
+#[allow(clippy::too_many_arguments)]
+fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f32, waiting: bool, draggable: bool) -> Acted {
     let mut ui = ui.new_child(UiBuilder::new().max_rect(rect));
     ui.set_opacity(shown);
     let pointed = ui.rect_contains_pointer(rect);
+    // Snap tap has no key to start it, so there is none to show, and no key to carry it to.
+    let snap = m.mode == Mode::Snap;
+    // The row is the handle; its switch and buttons are laid over it after this, and keep their clicks.
+    let drag = draggable && !snap && ui.interact(rect, key.with("drag"), Sense::drag()).on_hover_cursor(egui::CursorIcon::Grab).drag_started();
     let hover = glide(ui.ctx(), key.with("hover"), 0.0, f32::from(pointed));
     ui.painter().rect_filled(rect.shrink2(vec2(6.0, 5.0)), 9.0, RAISED.gamma_multiply(0.55 * hover));
     let mid = rect.center().y;
@@ -2443,8 +2767,9 @@ fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f
     } else {
         m.trigger.as_str()
     };
-    let cap = Rect::from_min_size(pos2(edit.left() - 10.0 - key_width(&ui, label), mid - 13.0), vec2(key_width(&ui, label), 26.0));
-    let bind = key_button_at(&ui, cap, key.with("key"), label, waiting).on_hover_text("Change the key that fires this macro").clicked();
+    let width = if snap { 0.0 } else { key_width(&ui, label) };
+    let cap = Rect::from_min_size(pos2(edit.left() - 10.0 - width, mid - 13.0), vec2(width, 26.0));
+    let bind = !snap && key_button_at(&ui, cap, key.with("key"), label, waiting).on_hover_text("Change the key that fires this macro").clicked();
 
     let name = Rect::from_min_max(pos2(switch.right() + 14.0, rect.top()), pos2((switch.right() + 204.0).min(cap.left() - 12.0), rect.bottom()));
     let words = ui.painter().with_clip_rect(name.intersect(ui.clip_rect()));
@@ -2461,13 +2786,18 @@ fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f
                 Mode::Press => "Once per press",
                 Mode::Hold => "While held",
                 Mode::Toggle => "Start and stop",
+                Mode::Snap => "Snap tap",
             };
-            let says = if m.switch.is_empty() { m.mode.says().to_owned() } else { format!("{short} · {} on/off", m.switch) };
+            // Snap tap's own words run past the room there is under a name.
+            let long = if m.mode == Mode::Snap { "The key pressed last wins" } else { m.mode.says() };
+            let says = if m.switch.is_empty() { long.to_owned() } else { format!("{short} · {} on/off", m.switch) };
             words.text(pos2(name.left() + 20.0, mid + 10.0), Align2::LEFT_CENTER, says, FontId::proportional(12.5), MUTED);
             // The steps take whatever room is left, and play while the row is pointed at.
             let steps = Rect::from_min_max(pos2(name.right() + 12.0, mid - 14.0), pos2(cap.left() - 16.0, mid + 14.0));
             if steps.width() > 70.0 {
-                paint_steps(&ui, steps, &real.steps, hover_time(&ui, key.with("play"), pointed), 0.45 + 0.55 * live, m.mode != Mode::Press);
+                // Snap tap's two keys are not played: neither is pressed until the player holds both.
+                let playing = hover_time(&ui, key.with("play"), pointed && !snap);
+                paint_steps(&ui, steps, &real.steps, playing, 0.45 + 0.55 * live, m.mode != Mode::Press);
             }
         }
         Err(why) => {
@@ -2483,7 +2813,7 @@ fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f
             words.text(line.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, &why, FontId::proportional(12.5), INK);
         }
     }
-    Acted { changed, bind, share: shared, edit: edited, publish: published, remove: removed }
+    Acted { drag, changed, bind, share: shared, edit: edited, publish: published, remove: removed }
 }
 
 /// One macro in Discovery: its badge, what it is called and who made it. Returns whether Add was
@@ -2572,6 +2902,10 @@ mod tests {
         m.steps = vec![Step::Tap("@Crouch".into()), Step::Wait(20)];
         assert_eq!(draft_problem(&m, &crouch, true), None);
         assert!(draft_problem(&m, &[], true).is_some_and(|why| why.starts_with("Needs your Crouch key")));
+        // Snap tap needs two keys, and no key to start it.
+        let snap = Macro { name: "Snap".into(), mode: Mode::Snap, steps: vec![Step::Tap("A".into())], ..Macro::default() };
+        assert!(draft_problem(&snap, &crouch, true).is_some_and(|why| why.starts_with("Snap tap takes two keys")));
+        assert_eq!(draft_problem(&Macro { steps: vec![Step::Tap("A".into()), Step::Tap("D".into())], ..snap }, &crouch, true), None);
         // A Discovery macro being changed needs neither a key of its own nor the admin's binds.
         let listed = Macro { trigger: String::new(), ..m.clone() };
         assert_eq!(draft_problem(&listed, &[], false), None);
@@ -2579,6 +2913,19 @@ mod tests {
         m.steps.pop();
         assert_eq!(draft_problem(&m, &crouch, true).as_deref(), Some("A repeating macro needs waits adding up to 5 ms or more, or an input limit."));
         assert!(draft_problem(&Macro { trigger: String::new(), ..m }, &[], false).is_some_and(|why| why.starts_with("A repeating macro")));
+    }
+
+    #[test]
+    fn a_carried_step_takes_the_place_it_has_passed() {
+        let middles = [50.0, 150.0, 250.0];
+        assert_eq!([place(120.0, 1, &middles), place(49.0, 1, &middles), place(251.0, 1, &middles)], [1, 0, 2]);
+        // There is nowhere past either end.
+        assert_eq!([place(-40.0, 0, &middles), place(900.0, 2, &middles), place(10.0, 0, &[50.0])], [0, 2, 0]);
+        // Every key drawn on the keyboard is one Lore knows.
+        let drawn = BOARD.iter().flat_map(|row| row.iter()).map(|key| key.0).chain(MOUSE_KEYS.iter().map(|key| key.0));
+        assert_eq!(drawn.filter(|name| !name.is_empty() && Input::named(name).is_none()).collect::<Vec<_>>(), Vec::<&str>::new());
+        // No row is wider than the 15 keys of the main block, a gap, and the 3 beside it.
+        assert!(BOARD.iter().all(|row| (15.0..=18.5).contains(&row.iter().map(|key| key.2).sum::<f32>())));
     }
 
     #[test]

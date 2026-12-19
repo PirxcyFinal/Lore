@@ -15,8 +15,8 @@ pub const SIDE: usize = 400;
 /// most when this was set.
 const SAME: f32 = 0.65;
 /// How alike a place has to look from afar to be worth a close look, and how many places get one.
-const ROUGH: f32 = 0.4;
-const TRIES: usize = 6;
+const ROUGH: f32 = 0.3;
+const TRIES: usize = 24;
 
 /// How light each pixel is, 0 to 255, row by row from the top.
 pub struct Grey {
@@ -132,6 +132,11 @@ impl Picture {
 
     /// The middle of where this picture is in `screen`, if it is there.
     pub fn find(&self, screen: &Grey) -> Option<(usize, usize)> {
+        self.best(screen).filter(|best| best.0 >= SAME).map(|(_, x, y)| (x, y))
+    }
+
+    /// The place in `screen` most like this picture: how alike, and its middle. None if nowhere comes near.
+    fn best(&self, screen: &Grey) -> Option<(f32, usize, usize)> {
         if self.width > screen.width || self.height > screen.height {
             return None;
         }
@@ -144,7 +149,7 @@ impl Picture {
         rough.sort_by(|a, b| b.0.total_cmp(&a.0));
         // The likeliest few that are not each other's neighbours get a close look, a pixel at a time around them.
         let mut tried: Vec<(usize, usize)> = Vec::new();
-        let mut best = (SAME, None);
+        let mut best: Option<(f32, usize, usize)> = None;
         for (_, x, y) in rough {
             if tried.iter().any(|(tx, ty)| tx.abs_diff(x) <= 2 && ty.abs_diff(y) <= 2) {
                 continue;
@@ -154,16 +159,18 @@ impl Picture {
             for close_y in near(y, screen.height - self.height) {
                 for close_x in near(x, screen.width - self.width) {
                     let alike = screen.alike(close_x, close_y, &self.whole);
-                    if alike >= best.0 {
-                        best = (alike, Some((close_x + self.width / 2, close_y + self.height / 2)));
+                    if best.is_none_or(|best| alike > best.0) {
+                        best = Some((alike, close_x + self.width / 2, close_y + self.height / 2));
                     }
                 }
             }
-            if best.1.is_some() || tried.len() == TRIES {
+            // The same picture can be on screen twice, one of them fainter: every likely place is looked at, and
+            // the best of them taken.
+            if tried.len() == TRIES {
                 break;
             }
         }
-        best.1
+        best
     }
 }
 
@@ -172,10 +179,11 @@ pub fn text(png: &[u8]) -> Result<String, String> {
     Picture::decode(png).map(|_| STANDARD.encode(png))
 }
 
-/// The main screen as it is now. None where Lore cannot see the screen.
-// shortcut: the main screen only, so a game on another screen is never found; take in every screen if players ask.
+/// The inside of the window in front as it shows now, which is the game's while a macro runs, and where its top
+/// left corner is on the screen. Nothing outside the game is taken for the picture. None where Lore cannot see it.
+// shortcut: only what is on the main screen, so a game on another screen is never found; take in every screen if players ask.
 #[cfg(windows)]
-pub fn screen() -> Option<Grey> {
+pub fn game() -> Option<(Grey, usize, usize)> {
     #[repr(C)]
     struct Header {
         size: u32,
@@ -187,6 +195,9 @@ pub fn screen() -> Option<Grey> {
     }
     #[link(name = "user32")]
     unsafe extern "system" {
+        fn GetForegroundWindow() -> isize;
+        fn GetClientRect(window: isize, rect: *mut [i32; 4]) -> i32;
+        fn ClientToScreen(window: isize, point: *mut [i32; 2]) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn GetDC(window: isize) -> isize;
         fn ReleaseDC(window: isize, dc: isize) -> i32;
@@ -203,7 +214,15 @@ pub fn screen() -> Option<Grey> {
     }
     const COPY: u32 = 0x00CC_0020;
     unsafe {
-        let (width, height) = (GetSystemMetrics(0), GetSystemMetrics(1));
+        let window = GetForegroundWindow();
+        let (mut inside, mut corner) = ([0; 4], [0; 2]);
+        if window == 0 || GetClientRect(window, &mut inside) == 0 || ClientToScreen(window, &mut corner) == 0 {
+            return None;
+        }
+        // The part of it that is on the main screen.
+        let (left, top) = (corner[0].max(0), corner[1].max(0));
+        let (right, bottom) = ((corner[0] + inside[2]).min(GetSystemMetrics(0)), (corner[1] + inside[3]).min(GetSystemMetrics(1)));
+        let (width, height) = (right - left, bottom - top);
         if width <= 0 || height <= 0 {
             return None;
         }
@@ -213,18 +232,18 @@ pub fn screen() -> Option<Grey> {
         let mut bgra = vec![0u8; width as usize * height as usize * 4];
         // A height below zero asks for the rows from the top down.
         let mut header = Header { size: 40, width, height: -height, planes: 1, bits: 32, rest: [0; 6] };
-        let copied = BitBlt(copy, 0, 0, width, height, shown, 0, 0, COPY) != 0;
+        let copied = BitBlt(copy, 0, 0, width, height, shown, left, top, COPY) != 0;
         SelectObject(copy, before);
         let read = copied && GetDIBits(copy, bitmap, 0, height as u32, bgra.as_mut_ptr(), &mut header, 0) == height;
         DeleteObject(bitmap);
         DeleteDC(copy);
         ReleaseDC(0, shown);
-        read.then(|| Grey::of(width as usize, height as usize, &bgra, [2, 1, 0]))
+        read.then(|| (Grey::of(width as usize, height as usize, &bgra, [2, 1, 0]), left as usize, top as usize))
     }
 }
 
 #[cfg(not(windows))]
-pub fn screen() -> Option<Grey> {
+pub fn game() -> Option<(Grey, usize, usize)> {
     None
 }
 
@@ -275,6 +294,14 @@ mod tests {
         }
         (0..300).for_each(|n| screen.light[(149 + n * 7 % 50) * 480 + 251 + n * 31 % 137] = 255);
         assert_eq!(button.find(&screen), Some((251 + 68, 149 + 25)));
+        // The same button again, fainter, further down: the clearer one is the one found.
+        for row in 0..50 {
+            for col in 0..137 {
+                screen.light[(240 + row) * 480 + 20 + col] =
+                    screen.light[(149 + row) * 480 + 251 + col] / 2 + if (row + col) % 3 == 0 { 90 } else { 30 };
+            }
+        }
+        assert_eq!(button.find(&screen), Some((251 + 68, 149 + 25)));
         // Other blocks are not it, and neither is a flat patch.
         assert_eq!(button.find(&screen_of(480, blocks(480, 300, 99))), None);
         assert_eq!(button.find(&screen_of(480, vec![40; 480 * 300])), None);
@@ -299,9 +326,9 @@ mod tests {
 
     #[test]
     #[ignore = "reads the screen"]
-    fn the_screen_is_read_and_a_piece_of_it_found() {
-        let screen = screen().unwrap();
-        assert!(screen.width >= 640 && screen.light.iter().any(|l| *l != 0), "the screen came back black");
+    fn the_window_in_front_is_read_and_a_piece_of_it_found() {
+        let (screen, left, top) = game().unwrap();
+        assert!(screen.width >= 300 && screen.light.iter().any(|l| *l != 0), "the window came back black");
         // The first piece of it with a shape to it, and that piece somewhere else on a screen that is not this one.
         let spots = (0..screen.height - 67).step_by(40).flat_map(|y| (0..screen.width - 111).step_by(40).map(move |x| (x, y)));
         let (x, y, piece) = spots.filter_map(|(x, y)| Some((x, y, cut(&screen, x, y, 111, 67).ok()?))).next().expect("a screen with nothing on it");
@@ -309,6 +336,11 @@ mod tests {
         assert!(piece.find(&screen).is_some(), "the piece at {x}, {y}");
         let found = started.elapsed();
         assert_eq!(piece.find(&screen_of(1920, blocks(1920, 1080, 5))), None);
-        println!("{} by {}: found in {found:?}, not found in {:?}", screen.width, screen.height, started.elapsed() - found);
+        println!("{} by {} at {left}, {top}: found in {found:?}, not found in {:?}", screen.width, screen.height, started.elapsed() - found);
+        // With LORE_SNIPS a folder of PNG files: how alike the likeliest place in the window is to each, of 1.
+        for file in std::env::var("LORE_SNIPS").iter().flat_map(std::fs::read_dir).flatten().flatten() {
+            let best = std::fs::read(file.path()).ok().and_then(|png| Picture::decode(&png).ok()).map(|snip| snip.best(&screen));
+            println!("{}: {best:.2?}", file.path().display());
+        }
     }
 }

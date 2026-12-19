@@ -25,5 +25,21 @@
       { "tap": "@Jump" }, { "wait": 260 }, { "down": "@Crouch" }, { "wait": 3 }, { "up": "@Crouch" }, { "wait": 320 },
       { "tap": "@Jump" }, { "wait": 259 }, { "down": "@Crouch" }, { "wait": 4 }, { "up": "@Crouch" }, { "wait": 321 }
     ]
+  },
+  {
+    "name": "Snap tap: A and D",
+    "author": "Lore",
+    "verified": true,
+    "description": "Hold A and D together and the one you pressed last wins, so you change direction without letting go of the other. Always at work while it is on; it needs no key of its own.",
+    "mode": "snap",
+    "steps": [{ "tap": "A" }, { "tap": "D" }]
+  },
+  {
+    "name": "Snap tap: W and S",
+    "author": "Lore",
+    "verified": true,
+    "description": "Hold W and S together and the one you pressed last wins, so you stop and turn back without letting go of the other. Always at work while it is on; it needs no key of its own.",
+    "mode": "snap",
+    "steps": [{ "tap": "W" }, { "tap": "S" }]
   }
 ]

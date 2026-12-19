@@ -7,7 +7,8 @@
 //!
 //! `lore icon <png> [size]` writes the app icon, which the macOS packaging uses. `lore shot <png> [page] [seconds]
 //! [x,y]` opens the window, saves a picture of it and exits; it is how the interface gets looked at during
-//! development.
+//! development. With `x,y>x,y` in place of `x,y` the pointer drags from the first place to the second before the
+//! picture, and with `!` after that it lets go there (a click, when both places are the same).
 
 // In a release build there is no console window behind the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -38,9 +39,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         ["shot", path, ..] => {
             let seconds = args.get(3).map_or(Ok(3.5), |s| s.parse())?;
-            // "x,y": where the pointer is in the picture.
-            let hover = args.get(4).and_then(|at| at.split_once(',')).and_then(|(x, y)| Some(eframe::egui::pos2(x.parse().ok()?, y.parse().ok()?)));
-            gui::run(Some(gui::Shot { path: path.into(), page: args.get(2).cloned().unwrap_or_default(), seconds, hover }), None)?;
+            // "x,y": where the pointer is in the picture. "x,y>x,y" drags from the first to the second and holds on
+            // there; with "!" after it, it lets go there before the picture.
+            let place = |at: &str| at.split_once(',').and_then(|(x, y)| Some(eframe::egui::pos2(x.parse().ok()?, y.parse().ok()?)));
+            let path_of = args.get(4).map(|way| way.trim_end_matches('!').split_once('>').unwrap_or((way, "")));
+            let hover = path_of.and_then(|(from, _)| place(from));
+            let drag = path_of.and_then(|(_, to)| place(to)).map(|to| (to, args[4].ends_with('!')));
+            let page = args.get(2).cloned().unwrap_or_default();
+            gui::run(Some(gui::Shot { path: path.into(), page, seconds, hover, drag, held: false }), None)?;
         }
         _ => {
             eprintln!("usage: lore [--version | open <file.lore> | icon <png> [size]]");

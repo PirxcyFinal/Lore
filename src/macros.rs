@@ -179,6 +179,9 @@ pub enum Mode {
     Hold,
     /// The trigger starts the steps repeating, and stops them the next time.
     Toggle,
+    /// Snap tap. Nothing starts it and no steps run: its two steps name two keys that oppose each other, and while
+    /// both are held the one pressed last wins, the other being let go for the player.
+    Snap,
 }
 
 impl Mode {
@@ -187,6 +190,7 @@ impl Mode {
             Mode::Press => "Runs once per press",
             Mode::Hold => "Repeats while held",
             Mode::Toggle => "Press to start, press again to stop",
+            Mode::Snap => "Of its two keys, the one pressed last wins",
         }
     }
 }
@@ -294,6 +298,9 @@ impl Macro {
                 Some(switch) if Some(switch) == trigger => return fail("its on/off key has to be another key than the one that starts it".into()),
                 Some(_) => {}
             }
+        }
+        if self.mode == Mode::Snap {
+            return if self.snap().is_some() { Ok(()) } else { fail("snap tap takes two keys, one each way, and they cannot be the same".into()) };
         }
         let mut waited = 0;
         for step in &self.steps {
@@ -414,8 +421,16 @@ impl Macro {
         found.then_some(m)
     }
 
+    /// The two keys of a snap tap macro.
+    pub fn snap(&self) -> Option<(Input, Input)> {
+        let [Step::Tap(one), Step::Tap(other)] = self.steps.as_slice() else { return None };
+        let pair = (Input::named(one)?, Input::named(other)?);
+        (self.mode == Mode::Snap && pair.0 != pair.1 && pair.0.presses() && pair.1.presses()).then_some(pair)
+    }
+
     pub fn runnable(&self, binds: &[Bind]) -> Result<Macro, String> {
-        if self.trigger.is_empty() {
+        // Snap tap is always at work while it is on: there is no key to start it.
+        if self.trigger.is_empty() && self.mode != Mode::Snap {
             return Err(format!("{}: pick the key that starts it", self.name));
         }
         self.resolved(binds)
@@ -563,6 +578,14 @@ mod tests {
         assert_eq!((Step::Scroll(-3).says(), Step::Scroll(2).says()), ("Scroll up 3".into(), "Scroll down 2".into()));
         refused(&wheel(0), "notches");
         refused(&wheel(51), "notches");
+        // Snap tap: two different keys, and no key to start it.
+        let snap = |steps: &str| format!(r#"{{"name": "Snap", "mode": "snap", "steps": [{steps}]}}"#);
+        let read = parse(&snap(r#"{"tap": "A"}, {"tap": "D"}"#)).unwrap().remove(0);
+        assert_eq!(read.snap().map(|(a, d)| (a.name(), d.name())), Some(("A", "D")));
+        assert!(read.runnable(&[]).is_ok());
+        refused(&snap(r#"{"tap": "A"}, {"tap": "a"}"#), "two keys");
+        refused(&snap(r#"{"tap": "A"}, {"wait": 5}"#), "two keys");
+        refused(&snap(r#"{"tap": "A"}"#), "two keys");
         refused("sens 0.4", "not a macro");
         refused(r#"{"name": "x", "trigger": "E"}"#, "steps");
         refused(r#"{"name": "x", "trigger": "Hyper", "steps": [{"tap": "E"}]}"#, "not a key");

@@ -69,10 +69,12 @@ fn read<T: serde::de::DeserializeOwned>(body: &str) -> Result<T, Failed> {
     serde_json::from_str(body).map_err(|e| Failed::Said(format!("Lore's API sent something unreadable: {e}")))
 }
 
-/// Discovery's online list. One that breaks Lore's rules (an older server, say) is left out rather than losing the rest.
+/// Discovery's online list. One that breaks Lore's rules (an older server, say), or that this copy of Lore cannot
+/// read (a kind of step added since), is left out rather than losing the rest.
 pub fn list() -> Result<Vec<Macro>, Failed> {
-    let all: Vec<Macro> = read(&answer(agent().get(format!("{}/macros", base())).call())?)?;
-    Ok(all.into_iter().filter(|m| m.check().is_ok() && m.trigger.is_empty()).collect())
+    let all: Vec<serde_json::Value> = read(&answer(agent().get(format!("{}/macros", base())).call())?)?;
+    let read = all.into_iter().filter_map(|m| serde_json::from_value::<Macro>(m).ok());
+    Ok(read.filter(|m| m.check().is_ok() && m.trigger.is_empty()).collect())
 }
 
 /// Tells Discovery a macro was added to someone's library, and gives its count, which goes up once per address.

@@ -121,7 +121,7 @@ Make the file runnable with `chmod +x Lore-*-linux-x86_64` and start it. Lore ne
 
 **3. Add a macro.** Open **Discovery**, pick one and press **Add**. Lore asks which key should start it: press that key.
 
-**4. Play.** Switch it on in **Your macros** and press its key in game. On Windows a macro fires only while Roblox is the window in front, so its key does nothing anywhere else. The switch at the bottom of the sidebar turns every macro off at once.
+**4. Play.** Switch it on in **Your macros** and press its key in game. On Windows a macro fires only while Roblox is the window in front, so its key does nothing anywhere else. **Turn all off** in Your macros (or the switch at the bottom of the sidebar) stops every macro at once, and **Turn back on** brings back the ones that were on.
 
 </td>
     <td width="55%"><img src="docs/settings.png" alt="The Settings page with the key binds read from a settings code, and the switches under them"></td>
@@ -132,15 +132,18 @@ Make the file runnable with `chmod +x Lore-*-linux-x86_64` and start it. Lore ne
 
 <img src="docs/library.png" alt="Two macros in the library, each with its steps and the key that starts it">
 
-Every macro you've added, with its steps, the key that starts it (click it to change it) and a switch. The pencil opens it in the maker to change it, and the grid publishes it to Discovery. A macro runs in one of three ways:
+Every macro you've added, with its steps, the key that starts it (click it to change it) and a switch. The pencil opens it in the maker to change it, and the grid publishes it to Discovery. A macro runs in one of four ways:
 
 | | |
 | --- | --- |
 | **Once per press** | Runs its steps once each time you press the key. |
 | **While held** | Repeats its steps for as long as you hold the key. |
 | **Start and stop** | Press once to start it repeating, and again to stop. |
+| **Snap tap** | No key starts it. It names two keys that oppose each other, such as A and D: while you hold both, the one you pressed last wins, so you change direction without letting go of the other. |
 
 Each key starts one macro: giving a second macro the same key switches the first one off, and Lore says so. Anything a macro is holding down is let go when it stops.
+
+Under the list is a picture of your keyboard and mouse. A key that starts a macro stands taller: white while the macro is on, outlined while it is off, and pointing at it says which macro. Drag a macro from the list onto a key to start it with that key. The keyboard button beside **Turn all off** hides the picture. The number pad isn't drawn; click a macro's key in the list to put it there.
 
 ## Discovery
 
@@ -156,9 +159,11 @@ The list is fetched from [lore.pirxcy.dev](https://lore.pirxcy.dev) each time yo
 
 <img src="docs/maker.png" alt="The macro maker with two jump steps and a wait between them">
 
-Give it a name, then add steps: a key, a wait, a mouse move, a turn of the mouse wheel, or an image to click. A key can be one of your binds (**Jump**, **Crouch**…), so it presses each player's own key once you share it. The steps run left to right, with the wait between two steps in the gap.
+Give it a name, then add steps: a key, a wait, a mouse move, a turn of the mouse wheel, or an image to click. A key can be one of your binds (**Jump**, **Crouch**…), so it presses each player's own key once you share it. The steps run left to right, with the wait between two steps in the gap. Drag a step to move it: the others make room as it passes them, and it drops into the place it is over.
 
-**An image to click** waits until a picture is on your screen, then clicks the middle of it: a button that comes up between rounds, say. Snip the picture off your own screen with Win+Shift+S while it shows in game, then pick the saved PNG file (Windows keeps snips in `Pictures\Screenshots`). Lore goes by its shapes, so it is still found lit up under the pointer or with sparkles over it, but it has to be the same size as when you snipped it and on your main screen. It needs lettering or a shape in it, not one flat colour, and can be 400 pixels each way at most. Set the macro to **Start and stop** with a wait after the image, and Lore keeps watching for it. Windows only, and a macro with one can be shared as a file but not published.
+**Snap tap** is made here too: pick it beside the other ways to run, and its steps are just its two keys. Discovery has one for A and D and one for W and S.
+
+**An image to click** waits until a picture is on your screen, then clicks the middle of it: a button that comes up between rounds, say. Snip the picture off your own screen with Win+Shift+S while it shows in game, then pick the saved PNG file (Windows keeps snips in `Pictures\Screenshots`). Lore goes by its shapes, so it is still found lit up under the pointer or with sparkles over it, but it has to be the same size as when you snipped it. Only the game's own window is searched, on your main screen, and a button that is still sliding in is waited for until it stops. It needs lettering or a shape in it, not one flat colour, and can be 400 pixels each way at most. Set the macro to **Start and stop** with a wait after the image, and Lore keeps watching for it. Windows only, and a macro with one can be shared as a file but not published.
 
 Two more settings sit under the key that fires it. **On/off key** is a key that switches the macro on and off while you play, so you don't have to come back to Lore; the library shows it beside the macro. **Input limit** is the most keys it presses a second: it holds back a macro that's faster than the game can follow, and it paces a repeating macro that has no waits of its own.
 
@@ -192,6 +197,13 @@ No. It only checks which keys are down, and presses keys of its own when a macro
 <br>
 
 A macro can only press the keys Lore knows, click, move the mouse and wait. A repeating macro has to wait at least 5 ms each time round, and nothing runs until you give it a key and switch it on.
+</details>
+
+<details>
+<summary><b>Can macros stop while I type in chat?</b></summary>
+<br>
+
+Switch on **Roblox Chat detection** in Settings. Pressing `/` in game opens the chat, so Lore stops every macro from then until you press Enter or Esc, and the sidebar says they are paused. Lore can't see a chat closed by clicking outside it: press Esc and they come back.
 </details>
 
 <details>
