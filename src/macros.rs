@@ -210,9 +210,75 @@ pub enum Step {
     Move(i32, i32),
     /// Turn the mouse wheel by this many notches, down; below zero is up.
     Scroll(i32),
-    /// Wait until this picture is on the screen, then click it. The picture is a PNG file as base64 text, snipped
-    /// from the player's own screen. Empty until one is picked.
-    Image(String),
+    /// Wait until this picture is on the screen, then click it.
+    Image(Sight),
+}
+
+/// A picture to click and how it is clicked. The picture is a PNG file as base64 text, snipped from the player's
+/// own screen, and empty until one is picked. The times are in milliseconds.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(from = "Seen", into = "Seen")]
+pub struct Sight {
+    pub png: String,
+    /// How long the pointer takes to get to it. 0 puts it there in one jump.
+    pub glide: u32,
+    /// How long the pointer rests on it before the click.
+    pub rest: u32,
+    /// How long it is looked for before the run gives up. 0 looks until the macro is stopped.
+    pub timeout: u32,
+}
+
+impl Sight {
+    /// The times a picture is clicked with until the player changes them, and the most each can be.
+    pub const GLIDE: u32 = 100;
+    pub const REST: u32 = 120;
+    pub const SLOWEST: u32 = 2_000;
+    pub const PATIENCE: u32 = 600_000;
+
+    pub fn of(png: String) -> Sight {
+        Sight { png, glide: Sight::GLIDE, rest: Sight::REST, timeout: 0 }
+    }
+}
+
+/// How a picture step is written down: as the picture alone while its times are as they come, which is how every
+/// one was written before it had times, and what older copies of Lore still read.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Seen {
+    Plain(String),
+    Timed {
+        png: String,
+        #[serde(default = "glide")]
+        glide: u32,
+        #[serde(default = "rest")]
+        rest: u32,
+        #[serde(default)]
+        timeout: u32,
+    },
+}
+
+fn glide() -> u32 {
+    Sight::GLIDE
+}
+
+fn rest() -> u32 {
+    Sight::REST
+}
+
+impl From<Seen> for Sight {
+    fn from(seen: Seen) -> Sight {
+        match seen {
+            Seen::Plain(png) => Sight::of(png),
+            Seen::Timed { png, glide, rest, timeout } => Sight { png, glide, rest, timeout },
+        }
+    }
+}
+
+impl From<Sight> for Seen {
+    fn from(sight: Sight) -> Seen {
+        let Sight { png, glide, rest, timeout } = sight;
+        if (glide, rest, timeout) == (Sight::GLIDE, Sight::REST, 0) { Seen::Plain(png) } else { Seen::Timed { png, glide, rest, timeout } }
+    }
 }
 
 impl Step {
@@ -268,6 +334,9 @@ pub struct Macro {
     pub downloads: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub updated: u64,
+    /// Kept for a macro in the library: whether it is pinned to the top of the list.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -333,9 +402,13 @@ impl Macro {
                 Step::Scroll(n) if *n == 0 || n.unsigned_abs() > SCROLL => return fail(format!("a scroll is 1 to {SCROLL} notches up or down")),
                 Step::Scroll(_) => {}
                 Step::Image(_) if !cfg!(windows) => return fail("clicking an image works on Windows only".into()),
-                Step::Image(png) if png.is_empty() => return fail("pick the image to click".into()),
-                Step::Image(png) => {
-                    if let Err(why) = look::Picture::read(png) {
+                Step::Image(sight) if sight.png.is_empty() => return fail("pick the image to click".into()),
+                Step::Image(sight) if sight.glide.max(sight.rest) > Sight::SLOWEST => {
+                    return fail("the pointer can take 2 seconds at most to get to an image, and to rest on it".into());
+                }
+                Step::Image(sight) if sight.timeout > Sight::PATIENCE => return fail("an image is looked for for 10 minutes at most".into()),
+                Step::Image(sight) => {
+                    if let Err(why) = look::Picture::read(&sight.png) {
                         return fail(why);
                     }
                 }
@@ -372,7 +445,7 @@ impl Macro {
     /// This macro without what only Discovery may say of one: its tick, its author's picture, where it is listed
     /// and how often it has been added.
     pub fn unlisted(&self) -> Macro {
-        Macro { verified: false, avatar: String::new(), id: None, author_id: String::new(), downloads: 0, updated: 0, ..self.clone() }
+        Macro { verified: false, avatar: String::new(), id: None, author_id: String::new(), downloads: 0, updated: 0, pinned: false, ..self.clone() }
     }
 
     /// The text of a `.lore` file holding this macro: the JSON `parse` reads, without what only a library or
@@ -514,6 +587,24 @@ pub fn listed(mut online: Vec<Macro>) -> Vec<Macro> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_step_is_written_as_its_picture_alone_until_its_times_are_changed() {
+        let read = |text: &str| serde_json::from_str::<Step>(text).unwrap();
+        // The way older copies of Lore, and Discovery before it took times, read and write one.
+        let plain = Step::Image(Sight::of("abc".into()));
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"image":"abc"}"#);
+        assert_eq!(read(r#"{"image":"abc"}"#), plain);
+        let timed = Step::Image(Sight { glide: 0, timeout: 5000, ..Sight::of("abc".into()) });
+        let text = serde_json::to_string(&timed).unwrap();
+        assert_eq!(text, r#"{"image":{"png":"abc","glide":0,"rest":120,"timeout":5000}}"#);
+        assert_eq!(read(&text), timed);
+        // A time left out is the one a picture comes with.
+        assert_eq!(read(r#"{"image":{"png":"abc","timeout":5000}}"#), Step::Image(Sight { timeout: 5000, ..Sight::of("abc".into()) }));
+        // Times past the most each can be are turned down.
+        let slow = Macro { name: "Slow".into(), steps: vec![Step::Image(Sight { glide: 2001, ..Sight::of("abc".into()) })], ..Macro::default() };
+        assert!(slow.check().is_err());
+    }
 
     #[test]
     fn a_published_copy_of_a_bundled_macro_gives_it_its_count() {

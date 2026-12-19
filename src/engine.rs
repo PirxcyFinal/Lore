@@ -731,8 +731,14 @@ enum Act {
     Wait(Duration),
     Move(i32, i32),
     Scroll(i32),
-    /// Wait for this picture to be on the screen, then click it.
-    Find(look::Picture),
+    /// Wait for this picture to be on the screen, then click it: the pointer takes `glide` to get there and rests
+    /// on it for `settle` first. Not there after `patience`, the run ends.
+    Find {
+        picture: look::Picture,
+        glide: Duration,
+        settle: Duration,
+        patience: Option<Duration>,
+    },
 }
 
 /// How long between two looks at the game for a picture, and between the look that finds it and the one that
@@ -742,12 +748,10 @@ const STILL: Duration = Duration::from_millis(60);
 /// How far apart two notches of the mouse wheel are sent. Sent all at once, some of them went missing in Roblox,
 /// which looks to take one notch a frame. This is a frame at 33 a second, with room to spare at 60.
 const NOTCH: Duration = Duration::from_millis(30);
-/// The pointer goes to a picture in this many steps, this far apart, as a hand takes it there. Sent there in one
-/// jump, Roblox clicked where the pointer had been.
-const GLIDE: (i32, Duration) = (10, Duration::from_millis(10));
-/// How long the pointer rests on a picture before its click, for the game to take in that it is there, and how
-/// long the click is held.
-const ARRIVE: Duration = Duration::from_millis(120);
+/// The pointer goes to a picture in steps this far apart, as a hand takes it there. Sent there in one jump,
+/// which a step can ask for, Roblox has clicked where the pointer had been.
+const GLIDE: Duration = Duration::from_millis(10);
+/// How long the click on a picture is held.
 const HOLD: Duration = Duration::from_millis(50);
 
 /// Snap tap on a pair of keys that oppose each other, such as A and D.
@@ -821,7 +825,12 @@ impl Slot {
             Step::Wait(ms) => Some(Act::Wait(Duration::from_millis(*ms))),
             Step::Move(x, y) => Some(Act::Move(*x, *y)),
             Step::Scroll(n) => Some(Act::Scroll(*n)),
-            Step::Image(png) => look::Picture::read(png).ok().map(Act::Find),
+            Step::Image(sight) => look::Picture::read(&sight.png).ok().map(|picture| Act::Find {
+                picture,
+                glide: Duration::from_millis(sight.glide.into()),
+                settle: Duration::from_millis(sight.rest.into()),
+                patience: (sight.timeout > 0).then(|| Duration::from_millis(sight.timeout.into())),
+            }),
         });
         let switch = if m.switch.is_empty() { None } else { Some(Input::named(&m.switch)?) };
         let snap = m.snap();
@@ -886,7 +895,7 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
             slots = macros.iter().filter_map(Slot::new).collect();
             let presses = |act: &Act| match act {
                 Act::Send(input, _) => Some(*input),
-                Act::Find(_) => Some(Input::Mouse(0)),
+                Act::Find { .. } => Some(Input::Mouse(0)),
                 _ => None,
             };
             pressed = slots.iter().flat_map(|s| s.acts.iter()).filter_map(presses).collect();
@@ -1032,7 +1041,7 @@ fn run(acts: &[Act], repeat: bool, gap: Option<Duration>, stop: &AtomicBool) {
     let mut held: Vec<Input> = Vec::new();
     let mut last: Option<Instant> = None;
     'run: loop {
-        for act in acts {
+        'pass: for act in acts {
             if stop.load(Relaxed) {
                 break 'run;
             }
@@ -1068,33 +1077,46 @@ fn run(acts: &[Act], repeat: bool, gap: Option<Duration>, stop: &AtomicBool) {
                         let _ = enigo.scroll(notches.signum(), Axis::Vertical);
                     }
                 }
-                Act::Find(picture) => {
-                    // It looks again every so often, until the picture is there or the macro is stopped. It has to be
-                    // in the same place twice running: a button still sliding or fading in is not gone for early.
+                Act::Find { picture, glide, settle, patience } => {
+                    // It looks again every so often, until the picture is there, the macro is stopped or its time is
+                    // up. It has to be in the same place twice running: a button still sliding or fading in is not
+                    // gone for early.
+                    let began = Instant::now();
                     let mut before: Option<(usize, usize)> = None;
-                    let (x, y) = loop {
+                    let place = loop {
                         let found = look::game().and_then(|(game, left, top)| picture.find(&game).map(|(x, y)| (x + left, y + top)));
                         if let (Some(now), Some(before)) = (found, before)
                             && now.0.abs_diff(before.0) <= 2
                             && now.1.abs_diff(before.1) <= 2
                         {
-                            break now;
+                            break Some(now);
                         }
                         before = found;
                         if !rest(Instant::now() + if found.is_some() { STILL } else { LOOK }, stop) {
                             break 'run;
                         }
+                        // Asked after the wait, so a run that gives up has taken a moment, and a macro that repeats
+                        // cannot spin.
+                        if patience.is_some_and(|most| began.elapsed() >= most) {
+                            break None;
+                        }
                     };
+                    // Not there in time: this run ends here, and a macro that repeats starts again from its first step.
+                    let Some((x, y)) = place else { break 'pass };
                     let (x, y) = (x as i32, y as i32);
                     let (from_x, from_y) = enigo.location().unwrap_or((x, y));
-                    for step in 1..=GLIDE.0 {
-                        let _ = enigo.move_mouse(from_x + (x - from_x) * step / GLIDE.0, from_y + (y - from_y) * step / GLIDE.0, Coordinate::Abs);
-                        thread::sleep(GLIDE.1);
+                    let steps = ((glide.as_millis() / GLIDE.as_millis()) as i32).max(1);
+                    for step in 1..=steps {
+                        let _ = enigo.move_mouse(from_x + (x - from_x) * step / steps, from_y + (y - from_y) * step / steps, Coordinate::Abs);
+                        // One jump takes no time at all.
+                        if steps > 1 && !rest(Instant::now() + GLIDE, stop) {
+                            break 'run;
+                        }
                     }
                     // A nudge there and back, as Roblox goes by the pointer moving, not by where it was put.
                     let _ = enigo.move_mouse(1, 0, Coordinate::Rel);
                     let _ = enigo.move_mouse(-1, 0, Coordinate::Rel);
-                    if !rest(Instant::now() + ARRIVE, stop) {
+                    if !rest(Instant::now() + *settle, stop) {
                         break 'run;
                     }
                     send(&mut enigo, Input::Mouse(0), Direction::Press);

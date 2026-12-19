@@ -132,7 +132,7 @@ Make the file runnable with `chmod +x Lore-*-linux-x86_64` and start it. Lore ne
 
 <img src="docs/library.png" alt="Two macros in the library, each with its steps and the key that starts it">
 
-Every macro you've added, with its steps, the key that starts it (click it to change it) and a switch. The pencil opens it in the maker to change it, and the grid publishes it to Discovery. A macro runs in one of four ways:
+Every macro you've added, with its steps, the key that starts it (click it to change it) and a switch. The pin keeps it at the top of the list, the pencil opens it in the maker to change it, and the grid publishes it to Discovery. A macro runs in one of four ways:
 
 | | |
 | --- | --- |
@@ -143,7 +143,7 @@ Every macro you've added, with its steps, the key that starts it (click it to ch
 
 Each key starts one macro: giving a second macro the same key switches the first one off, and Lore says so. Anything a macro is holding down is let go when it stops.
 
-Under the list is a picture of your keyboard and mouse. A key that starts a macro stands taller: white while the macro is on, outlined while it is off, and pointing at it says which macro. Drag a macro from the list onto a key to start it with that key. The keyboard button beside **Turn all off** hides the picture. The number pad isn't drawn; click a macro's key in the list to put it there.
+Under the list is a picture of your keyboard and mouse. A key that starts a macro stands taller: white while the macro is on, with a little of the drifting colours of Lore's mark under it, and outlined while it is off. Pointing at it says which macro. Drag a macro from the list onto a key to start it with that key, or click the key and pick the macro from the list that opens. The keyboard button beside **Turn all off** hides the picture. The number pad isn't drawn; click a macro's key in the list to put it there.
 
 ## Discovery
 
@@ -159,11 +159,11 @@ The list is fetched from [lore.pirxcy.dev](https://lore.pirxcy.dev) each time yo
 
 <img src="docs/maker.png" alt="The macro maker with two jump steps and a wait between them">
 
-Give it a name, then add steps: a key, a wait, a mouse move, a turn of the mouse wheel, or an image to click. A key can be one of your binds (**Jump**, **Crouch**…), so it presses each player's own key once you share it. The steps run left to right, with the wait between two steps in the gap. Drag a step to move it: the others make room as it passes them, and it drops into the place it is over.
+Give it a name, then add steps: a key, a wait, a mouse move, a turn of the mouse wheel, or an image to click. A key can be one of your binds (**Jump**, **Crouch**…), so it presses each player's own key once you share it. The steps run left to right, with the wait between two steps in the gap. Drag a step to move it: the others make room as it passes them, and it drops into the place it is over. A macro too long for the window scrolls sideways, with the bar under the steps or with the mouse wheel while the pointer is over them.
 
 **Snap tap** is made here too: pick it beside the other ways to run, and its steps are just its two keys. Discovery has one for A and D and one for W and S.
 
-**An image to click** waits until a picture is on your screen, then clicks the middle of it: a button that comes up between rounds, say. Snip the picture off your own screen with Win+Shift+S while it shows in game, then pick the saved PNG file (Windows keeps snips in `Pictures\Screenshots`). Lore goes by its shapes, so it is still found lit up under the pointer or with sparkles over it, but it has to be the same size as when you snipped it. Only the game's own window is searched, on your main screen, and a button that is still sliding in is waited for until it stops. It needs lettering or a shape in it, not one flat colour, and can be 400 pixels each way at most. Set the macro to **Start and stop** with a wait after the image, and Lore keeps watching for it. Windows only, and a macro with one can be shared as a file but not published.
+**An image to click** waits until a picture is on your screen, then clicks the middle of it: a button that comes up between rounds, say. Snip the picture off your own screen with Win+Shift+S while it shows in game, then pick the saved PNG file (Windows keeps snips in `Pictures\Screenshots`). Lore goes by its shapes, so it is still found lit up under the pointer or with sparkles over it, but it has to be the same size as when you snipped it. Only the game's own window is searched, on your main screen, and a button that is still sliding in is waited for until it stops. It needs lettering or a shape in it, not one flat colour, and can be 400 pixels each way at most. Set the macro to **Start and stop** with a wait after the image, and Lore keeps watching for it. The line under the picture says how it is clicked, and opens the times to change: whether the pointer **glides** to it (over 100 ms, or however long you set) or **snaps** to it in one jump, how long it rests there before the click, and how long Lore looks before it gives up. With no limit it looks until the macro is stopped. A run that gives up ends there, and a macro that repeats starts again from its first step. Windows only. A macro with one can be shared as a file or published to Discovery, and its picture goes with it; Discovery takes 512 KB of pictures in one macro at most.
 
 Two more settings sit under the key that fires it. **On/off key** is a key that switches the macro on and off while you play, so you don't have to come back to Lore; the library shows it beside the macro. **Input limit** is the most keys it presses a second: it holds back a macro that's faster than the game can follow, and it paces a repeating macro that has no waits of its own.
 
@@ -255,7 +255,7 @@ A macro is a piece of JSON. Copy one, open **Your macros** and press Ctrl+V. A l
 | --- | --- |
 | `trigger` | The key that starts it. Leave it out and the player is asked for one. |
 | `mode` | `press` runs the steps once; `hold` repeats them while the key is held; `toggle` starts them repeating and stops them on the next press. |
-| `steps` | `{"tap": key}`, `{"down": key}`, `{"up": key}`, `{"wait": milliseconds}`, `{"move": [right, down]}`, `{"scroll": notches down, or below zero for up}`, `{"image": a PNG file as base64}`. |
+| `steps` | `{"tap": key}`, `{"down": key}`, `{"up": key}`, `{"wait": milliseconds}`, `{"move": [right, down]}`, `{"scroll": notches down, or below zero for up}`, `{"image": a PNG file as base64}`, or with its times in milliseconds `{"image": {"png": ..., "glide": 100, "rest": 120, "timeout": 0}}`. |
 | `switch` | A key that switches it on and off from in game. Optional, and not the same as `trigger`. |
 | `limit` | The most presses (and mouse moves) a second, up to 200. Optional; leave it out for no limit. |
 

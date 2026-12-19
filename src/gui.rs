@@ -10,7 +10,7 @@ use crate::engine::{Capture, Engine, Event, Recording};
 use crate::instance::{self, Claim};
 use crate::logo;
 use crate::look;
-use crate::macros::{self, Input, Macro, Mode, Step};
+use crate::macros::{self, Input, Macro, Mode, Sight, Step};
 use crate::settings::{self, Bind};
 use crate::tray;
 use crate::widgets::*;
@@ -325,7 +325,9 @@ impl App {
                 let keys = ["Mouse5", "Mouse4"].map(String::from);
                 let mut macros: Vec<Macro> = directory.iter().zip(keys).map(|(m, trigger)| Macro { enabled: true, trigger, ..m.clone() }).collect();
                 macros.extend(macros::parse(&given("LORE_MACRO")).unwrap_or_default().into_iter().map(|m| Macro { enabled: true, ..m }));
-                let draft = directory.iter().find(|m| m.name == "Hyperslide: double jump").cloned().unwrap_or_default();
+                // The macro in the maker: one handed in, or else one of Lore's own.
+                let draft = macros::parse(&given("LORE_DRAFT")).ok().and_then(|given| given.into_iter().next());
+                let draft = draft.or_else(|| directory.iter().find(|m| m.name == "Hyperslide: double jump").cloned()).unwrap_or_default();
                 Saved {
                     macros,
                     settings: given("LORE_SETTINGS"),
@@ -538,9 +540,6 @@ impl App {
         if let Some(own) = macros::bundled().into_iter().find(|own| own.plays_like(m)) {
             return self.say(ctx, format!("This plays the same as \"{}\", which comes with Lore and is already in Discovery.", own.name), true);
         }
-        if m.steps.iter().any(|step| matches!(step, Step::Image(_))) {
-            return self.say(ctx, "A macro that clicks an image can't go in Discovery yet. Save it as a file to share it.", true);
-        }
         let m = Macro { author: login.name.clone(), verified: false, avatar: String::new(), ..m.clone() };
         let token = login.token.clone();
         self.say(ctx, format!("Publishing {}...", m.name), false);
@@ -555,8 +554,10 @@ impl App {
             Ok(png) => {
                 let steps = &mut self.draft().steps;
                 match at.and_then(|i| steps.get_mut(i)) {
-                    Some(step) => *step = Step::Image(png),
-                    None => steps.push(Step::Image(png)),
+                    // Another picture for a step that has one keeps how that step clicks.
+                    Some(Step::Image(sight)) => sight.png = png,
+                    Some(step) => *step = Step::Image(Sight::of(png)),
+                    None => steps.push(Step::Image(Sight::of(png))),
                 }
             }
             Err(why) => self.say(ctx, format!("Could not use {}: {}.", file.display(), why.replacen("its image", "the image", 1)), true),
@@ -740,6 +741,24 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Pins macro `i` to the top of the library, or lets it go from there. The pinned ones come first, each group in
+    /// the order it had; the rows travel to their new places on their own.
+    fn pin(&mut self, i: usize) {
+        let Some(m) = self.saved.macros.get_mut(i) else { return };
+        m.pinned = !m.pinned;
+        // Whatever holds a place in the library keeps hold of the same macro.
+        let order = pinned_first(&self.saved.macros);
+        let now = |old: usize| order.iter().position(|&at| at == old).unwrap_or(old);
+        if let Some((at, _)) = &mut self.editing {
+            *at = now(*at);
+        }
+        if let Some(Target::Row(at)) = &mut self.binding {
+            *at = now(*at);
+        }
+        self.saved.macros = order.iter().map(|&at| self.saved.macros[at].clone()).collect();
+        self.sync();
     }
 
     /// Gives macro `i` in the library the key that starts it: one pressed when asked for, or one the macro was
@@ -959,7 +978,7 @@ impl App {
         const ROW: f32 = 62.0;
         let keys = keys(&self.saved.macros);
         let (mut changed, mut bind, mut share, mut remove, mut on) = (false, None, None, None, None);
-        let (mut edit, mut publish) = (None, None);
+        let (mut edit, mut publish, mut pin) = (None, None, None);
         // A macro taken hold of in the list is carried to a key on the keyboard under it.
         let carried = egui::DragAndDrop::payload::<usize>(ui.ctx()).map(|i| *i);
         let mut dropped = None;
@@ -967,16 +986,37 @@ impl App {
             egui::TopBottomPanel::bottom("keyboard").frame(Frame::new()).show_separator_line(false).show_inside(ui, |ui| {
                 ui.add_space(12.0);
                 Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(14).inner_margin(Margin::same(14)).show(ui, |ui| {
-                    let about = "Drag a macro onto a key to start it with that key. A white key starts a macro that is on.";
-                    ui.label(RichText::new(about).small().color(MUTED));
+                    let t = self.started.elapsed().as_secs_f32();
+                    // The pattern behind the page, smaller, fills the room the keys leave. Its place is kept under
+                    // all the card holds, and it is painted once the card's size is known.
+                    let pattern = ui.painter().add(egui::Shape::Noop);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Drag a macro onto a key, or click a key, to start it with that key.").small().color(MUTED));
+                        // What the two kinds of key that stand out mean.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            for (label, on) in [("Macro off", false), ("Macro on", true)] {
+                                ui.label(RichText::new(label).small().color(MUTED));
+                                let (swatch, _) = ui.allocate_exact_size(vec2(17.0, 15.0), Sense::hover());
+                                let glow = on.then(|| mark_colour(0.5, 0.5, t));
+                                let (cap, _) = paint_cap(ui.painter(), swatch, 4.into(), 3.0, 0.0, f32::from(on), 0.0, glow);
+                                if !on {
+                                    ui.painter().rect_stroke(cap, 4.0, Stroke::new(1.0_f32, MUTED), StrokeKind::Inside);
+                                }
+                                ui.add_space(8.0);
+                            }
+                        });
+                    });
                     ui.add_space(8.0);
-                    dropped = board(ui, &self.saved.macros, self.saved.on, carried.is_some());
+                    dropped = board(ui, &self.saved.macros, self.saved.on, carried.is_some(), t);
+                    ui.painter().set(pattern, monogram(ui.ctx(), ui.min_rect().expand(13.0), 13.into(), t, 0.6));
                 });
             });
         }
         // With all of them off, the list steps back.
         let awake = 0.5 + 0.5 * glide(ui.ctx(), Id::new("awake"), f32::from(self.saved.on), f32::from(self.saved.on));
         let draggable = self.saved.keyboard;
+        // The key of the macro pointed at, for the keyboard to ring.
+        let mut pointed = String::new();
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let (_, area) = ui.allocate_space(vec2(ui.available_width(), ROW * keys.len() as f32));
             // One panel holds every row, with a line between each two.
@@ -991,10 +1031,16 @@ impl App {
                 let rect = Rect::from_min_size(area.min + vec2(0.0, top), vec2(area.width(), ROW));
                 let gone = self.leaving.filter(|l| l.0 == i).map_or(0.0, |l| ((now - l.1) / LEAVE) as f32);
                 let shown = glide(ui.ctx(), keys[i].with("shown"), 0.0, 1.0) * (1.0 - gone).max(0.0) * awake;
+                if ui.rect_contains_pointer(rect) {
+                    pointed.clone_from(&m.trigger);
+                }
                 let acted = row(ui, rect, keys[i], m, &self.binds, shown, self.binding == Some(Target::Row(i)), draggable);
                 changed |= acted.changed;
                 if acted.drag {
                     egui::DragAndDrop::set_payload(ui.ctx(), i);
+                }
+                if acted.pin {
+                    pin = Some(i);
                 }
                 // Switched on with no key to start it: it stays off and asks for one, and comes on once it has it.
                 if acted.changed && m.enabled && m.trigger.is_empty() && m.mode != Mode::Snap {
@@ -1020,6 +1066,7 @@ impl App {
                 }
             }
         });
+        ui.data_mut(|d| d.insert_temp(Id::new("pointed macro key"), pointed));
         if let Some(m) = share.and_then(|i| self.saved.macros.get(i)).cloned() {
             self.share(ui.ctx(), &m);
         }
@@ -1047,6 +1094,9 @@ impl App {
         }
         if let Some((i, input)) = dropped {
             self.set_key(ui.ctx(), i, input);
+        }
+        if let Some(i) = pin.filter(|_| self.leaving.is_none()) {
+            self.pin(i);
         }
         // Its name goes with the pointer while it is carried.
         if let (Some(m), Some(at)) = (carried.and_then(|i| self.saved.macros.get(i)), ui.input(|i| i.pointer.interact_pos())) {
@@ -1317,7 +1367,7 @@ impl App {
                 ui.add_space(8.0);
                 let waits: Vec<bool> = draft.steps.iter().map(|step| matches!(step, Step::Wait(_))).collect();
                 let mut edit = None;
-                egui::ScrollArea::horizontal().id_salt("steps").show(ui, |ui| {
+                let strip = egui::ScrollArea::horizontal().id_salt("steps").show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         // Where the row starts, and the pointer while its button is down: a step taken hold of goes with it.
@@ -1507,9 +1557,9 @@ impl App {
                                             MUTED,
                                         );
                                     }
-                                    Step::Image(png) => {
+                                    Step::Image(sight) => {
                                         let place = Rect::from_center_size(body.center() - vec2(0.0, 9.0), vec2(body.width(), 32.0));
-                                        let picked = match thumb(inside.ctx(), png) {
+                                        let picked = match thumb(inside.ctx(), &sight.png) {
                                             // The picture itself, as large as fits, is the button that picks another.
                                             Some(texture) => {
                                                 let size = texture.size_vec2();
@@ -1531,9 +1581,73 @@ impl App {
                                         if picked.clicked() {
                                             image = Some(Some(i));
                                         }
-                                        let under = pos2(body.center().x, place.bottom() + 13.0);
-                                        let about = "Clicks it once it is on screen";
-                                        inside.painter().text(under, Align2::CENTER_CENTER, about, FontId::proportional(11.5), MUTED);
+                                        // How it is clicked, in a few words that open the times to change.
+                                        let moves = if sight.glide == 0 { "Snaps to it".to_owned() } else { format!("Glides {} ms", sight.glide) };
+                                        let waits =
+                                            if sight.timeout == 0 { "no time limit".to_owned() } else { format!("{} s limit", sight.timeout / 1000) };
+                                        let (about, named) =
+                                            (format!("{moves} \u{b7} {waits}"), format!("Step {} image options: {moves}, {waits}", i + 1));
+                                        let under = Rect::from_center_size(pos2(body.center().x, place.bottom() + 13.0), vec2(body.width(), 18.0));
+                                        let how = inside.interact(under, Id::new(("image how", i)), Sense::click());
+                                        how.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &named));
+                                        let lit = glide(inside.ctx(), how.id.with("hover"), 0.0, f32::from(how.hovered() || how.has_focus()));
+                                        let words = inside.painter().text(
+                                            under.center(),
+                                            Align2::CENTER_CENTER,
+                                            about,
+                                            FontId::proportional(11.5),
+                                            MUTED.lerp_to_gamma(INK, lit),
+                                        );
+                                        // Underlined, as the one line under a step that can be pressed.
+                                        inside.painter().hline(
+                                            words.x_range(),
+                                            words.bottom() + 1.0,
+                                            Stroke::new(1.0_f32, MUTED.gamma_multiply(0.5 + 0.5 * lit)),
+                                        );
+                                        let list = Id::new(("image options", i));
+                                        if how.clicked() {
+                                            inside.memory_mut(|memory| memory.toggle_popup(list));
+                                        }
+                                        let how = how.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Change how it is clicked");
+                                        egui::popup_below_widget(&inside, list, &how, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                                            ui.set_min_width(250.0);
+                                            let small = |text: &str| RichText::new(text).small().color(MUTED);
+                                            ui.label(small("How the pointer gets to it"));
+                                            ui.horizontal(|ui| {
+                                                if chip(ui, None, "Glide", sight.glide > 0).clicked() && sight.glide == 0 {
+                                                    sight.glide = Sight::GLIDE;
+                                                }
+                                                if chip(ui, None, "Snap", sight.glide == 0)
+                                                    .on_hover_text("It is there at once, in one jump")
+                                                    .clicked()
+                                                {
+                                                    sight.glide = 0;
+                                                }
+                                                if sight.glide > 0 {
+                                                    ui.add(
+                                                        egui::DragValue::new(&mut sight.glide)
+                                                            .range(10..=Sight::SLOWEST)
+                                                            .prefix("over ")
+                                                            .suffix(" ms"),
+                                                    );
+                                                }
+                                            });
+                                            ui.add_space(6.0);
+                                            ui.label(small("Rest on it before the click"));
+                                            ui.add(egui::DragValue::new(&mut sight.rest).range(0..=Sight::SLOWEST).suffix(" ms"));
+                                            ui.add_space(6.0);
+                                            ui.label(small("Give up if it is not found in"));
+                                            let mut seconds = sight.timeout / 1000;
+                                            let never = |n: f64, _| if n < 1.0 { "No limit".to_owned() } else { format!("{n:.0} s") };
+                                            let field = egui::DragValue::new(&mut seconds)
+                                                .range(0..=Sight::PATIENCE / 1000)
+                                                .speed(0.2)
+                                                .custom_formatter(never);
+                                            if ui.add(field).changed() {
+                                                sight.timeout = seconds * 1000;
+                                            }
+                                            ui.label(small("A run that gives up ends there. A macro that repeats starts again from its first step."));
+                                        });
                                     }
                                     Step::Wait(_) => {}
                                 }
@@ -1562,6 +1676,17 @@ impl App {
                         }
                     });
                 });
+                // The wheel goes through the steps while the pointer is over them, as few mice have one that turns
+                // sideways. It is taken here, before the page gets it, so the page stays where it is meanwhile.
+                let room = strip.content_size.x - strip.inner_rect.width();
+                if room > 0.0 && ui.rect_contains_pointer(strip.inner_rect) {
+                    let turned = ui.input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+                    if turned != 0.0 {
+                        let mut state = strip.state;
+                        state.offset.x = (state.offset.x - turned).clamp(0.0, room);
+                        state.store(ui.ctx(), strip.id);
+                    }
+                }
                 match edit {
                     Some(Edit::Back(i)) => {
                         draft.steps.swap(i - 1, i);
@@ -2500,7 +2625,7 @@ fn with_kind(step: &Step, kind: usize) -> Step {
         2 => Step::Up(key),
         3 => Step::Wait(20),
         4 => Step::Move(0, 0),
-        5 => Step::Image(String::new()),
+        5 => Step::Image(Sight::of(String::new())),
         _ => Step::Scroll(1),
     }
 }
@@ -2580,6 +2705,14 @@ fn mode_icon(mode: Mode) -> Icon {
     }
 }
 
+/// The library's macros in the order it shows them, by where each is now: the pinned ones first, each group in
+/// the order it had.
+fn pinned_first(macros: &[Macro]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..macros.len()).collect();
+    order.sort_by_key(|&at| !macros[at].pinned);
+    order
+}
+
 /// Where a step carried along the maker's row belongs: a neighbour's place, once its middle has passed that
 /// neighbour's, or its own.
 fn place(middle: f32, from: usize, middles: &[f32]) -> usize {
@@ -2598,44 +2731,46 @@ fn place(middle: f32, from: usize, middles: &[f32]) -> usize {
 const BOARD: [&[(&str, &str, f32)]; 6] = [
     &[("Escape", "Esc", 1.0), ("", "", 1.0), ("F1", "", 1.0), ("F2", "", 1.0), ("F3", "", 1.0), ("F4", "", 1.0), ("", "", 0.5),
       ("F5", "", 1.0), ("F6", "", 1.0), ("F7", "", 1.0), ("F8", "", 1.0), ("", "", 0.5), ("F9", "", 1.0), ("F10", "", 1.0), ("F11", "", 1.0),
-      ("F12", "", 1.0), ("", "", 0.5), ("PrintScreen", "Prt", 1.0), ("ScrollLock", "Scr", 1.0), ("Pause", "Pau", 1.0)],
+      ("F12", "", 1.0), ("", "", 0.5), ("PrintScreen", "PrtSc", 1.0), ("ScrollLock", "ScrLk", 1.0), ("Pause", "", 1.0)],
     &[("Grave", "`", 1.0), ("1", "", 1.0), ("2", "", 1.0), ("3", "", 1.0), ("4", "", 1.0), ("5", "", 1.0), ("6", "", 1.0), ("7", "", 1.0),
       ("8", "", 1.0), ("9", "", 1.0), ("0", "", 1.0), ("Minus", "-", 1.0), ("Equals", "=", 1.0), ("Backspace", "Back", 2.0), ("", "", 0.5),
-      ("Insert", "Ins", 1.0), ("Home", "Hm", 1.0), ("PageUp", "PgU", 1.0)],
+      ("Insert", "Ins", 1.0), ("Home", "", 1.0), ("PageUp", "PgUp", 1.0)],
     &[("Tab", "", 1.5), ("Q", "", 1.0), ("W", "", 1.0), ("E", "", 1.0), ("R", "", 1.0), ("T", "", 1.0), ("Y", "", 1.0), ("U", "", 1.0),
       ("I", "", 1.0), ("O", "", 1.0), ("P", "", 1.0), ("LeftBracket", "[", 1.0), ("RightBracket", "]", 1.0), ("Backslash", "\\", 1.5),
-      ("", "", 0.5), ("Delete", "Del", 1.0), ("End", "", 1.0), ("PageDown", "PgD", 1.0)],
+      ("", "", 0.5), ("Delete", "Del", 1.0), ("End", "", 1.0), ("PageDown", "PgDn", 1.0)],
     &[("CapsLock", "Caps", 1.75), ("A", "", 1.0), ("S", "", 1.0), ("D", "", 1.0), ("F", "", 1.0), ("G", "", 1.0), ("H", "", 1.0),
       ("J", "", 1.0), ("K", "", 1.0), ("L", "", 1.0), ("Semicolon", ";", 1.0), ("Apostrophe", "'", 1.0), ("Enter", "", 2.25)],
     &[("LShift", "Shift", 2.25), ("Z", "", 1.0), ("X", "", 1.0), ("C", "", 1.0), ("V", "", 1.0), ("B", "", 1.0), ("N", "", 1.0),
       ("M", "", 1.0), ("Comma", ",", 1.0), ("Period", ".", 1.0), ("Slash", "/", 1.0), ("RShift", "Shift", 2.75), ("", "", 1.5),
       ("Up", "", 1.0)],
     &[("LControl", "Ctrl", 1.25), ("LWin", "Win", 1.25), ("LAlt", "Alt", 1.25), ("Space", "", 6.25), ("RAlt", "Alt", 1.25),
-      ("RWin", "Win", 1.25), ("Menu", "", 1.25), ("RControl", "Ctrl", 1.25), ("", "", 0.5), ("Left", "", 1.0), ("Down", "Dn", 1.0),
-      ("Right", "Rt", 1.0)],
+      ("RWin", "Win", 1.25), ("Menu", "", 1.25), ("RControl", "Ctrl", 1.25), ("", "", 0.5), ("Left", "", 1.0), ("Down", "", 1.0),
+      ("Right", "", 1.0)],
 ];
 
-/// The mouse beside it, each button by where it sits on the mouse and how large it is, in keys.
-const MOUSE_KEYS: [(&str, &str, [f32; 4]); 5] = [
-    ("Mouse1", "L", [0.2, 0.2, 1.0, 1.6]),
-    ("Mouse3", "M", [1.26, 0.38, 0.48, 1.1]),
-    ("Mouse2", "R", [1.8, 0.2, 1.0, 1.6]),
-    ("Mouse5", "M5", [0.2, 2.05, 0.95, 0.72]),
-    ("Mouse4", "M4", [0.2, 2.83, 0.95, 0.72]),
-];
-
-/// A picture of the keyboard and the mouse, each key standing off the board. A key that starts a macro stands
-/// taller: white while the macro is on, outlined while it is off. While a macro is `carried` from the list a key
-/// sinks under it, and the macro and the key are returned once it is let go there.
-fn board(ui: &mut Ui, macros: &[Macro], awake: bool, carried: bool) -> Option<(usize, Input)> {
-    /// How wide the keyboard, the gap and the mouse are together, in keys.
-    const WIDE: f32 = 22.1;
-    let unit = (ui.available_width() / WIDE).clamp(18.0, 36.0).floor();
-    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), unit * 6.0 + 4.0), Sense::hover());
+/// A picture of the keyboard and the mouse: the keys stand in a tray, the mouse lies beside it, `t` seconds into
+/// the gradient of the mark on its palm. A key that starts a macro stands taller: white while the macro is on,
+/// outlined while it is off, and ringed while its macro is pointed at in the list. While a macro is `carried`
+/// from the list a key sinks under it, and the macro and the key are returned once it is let go there.
+fn board(ui: &mut Ui, macros: &[Macro], awake: bool, carried: bool, t: f32) -> Option<(usize, Input)> {
+    /// How wide the keyboard, the gap and the mouse are together, in keys; and the tray's rim, in points.
+    const WIDE: f32 = 22.5;
+    const RIM: f32 = 8.0;
+    let unit = ((ui.available_width() - 2.0 * RIM) / WIDE).clamp(18.0, 36.0).floor();
+    // The row of F keys stands a little apart from the rest, as on a keyboard.
+    let apart = (0.3 * unit).round();
+    let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), unit * 6.0 + apart + 2.0 * RIM), Sense::hover());
     let left = (area.center().x - unit * WIDE / 2.0).round();
     let (at, released) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.any_released()));
+    // The key of the macro pointed at in the list above, as of the last frame.
+    let shown: String = ui.data(|d| d.get_temp(Id::new("pointed macro key"))).unwrap_or_default();
+    let corner = (unit * 0.17).round() as u8;
+    let (letters, words) = ((unit * 0.34).clamp(8.5, 12.5), (unit * 0.27).clamp(7.5, 10.0));
     let mut dropped = None;
-    let mut key = |rect: Rect, name: &str, label: &str| {
+    // The light under each key whose macro is on. It goes under every key, so it is painted into a place kept for
+    // it before them.
+    let glows = std::cell::RefCell::new(Vec::new());
+    let mut key = |rect: Rect, round: egui::CornerRadius, name: &str, label: &str| {
         let input = Input::named(name);
         // Escape calls off the choice of a key, so it starts nothing.
         let takes = input.filter(|_| name != "Escape");
@@ -2645,14 +2780,48 @@ fn board(ui: &mut Ui, macros: &[Macro], awake: bool, carried: bool) -> Option<(u
         let names: Vec<String> = starts.iter().map(|m| if m.enabled { m.name.clone() } else { format!("{} (off)", m.name) }).collect();
         let said = match (takes, names.is_empty()) {
             (None, _) => format!("{name}: a macro cannot start with this key."),
-            (Some(_), true) => format!("{name}: no macro. Drag one here to start it with this key."),
-            (Some(_), false) => format!("{name} starts {}.", names.join(" and ")),
+            (Some(_), true) => format!("{name}: no macro. Click to pick one, or drag one here."),
+            (Some(_), false) => format!("{name} starts {}. Click to pick another.", names.join(" and ")),
         };
         let id = Id::new(("board", name));
-        let response = ui.interact(rect, id, Sense::hover());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &said));
+        let mut response = ui.interact(rect, id, if takes.is_some() { Sense::click() } else { Sense::hover() });
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, takes.is_some(), &said));
         let pointed = at.is_some_and(|at| rect.contains(at));
         let over = carried && takes.is_some() && pointed;
+        // A click on a key opens the list of macros over it, to pick the one this key starts.
+        if let Some(input) = takes {
+            response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let list = id.with("list");
+            if response.clicked() {
+                ui.memory_mut(|memory| memory.toggle_popup(list));
+            }
+            let close = egui::PopupCloseBehavior::CloseOnClickOutside;
+            egui::popup_above_or_below_widget(ui, list, &response, egui::AboveOrBelow::Above, close, |ui| {
+                ui.set_min_width(210.0);
+                ui.label(RichText::new(format!("Start with {name}")).small().color(MUTED));
+                let font = |size: f32, color: Color32| egui::TextFormat { font_id: FontId::proportional(size), color, ..Default::default() };
+                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                    // Snap tap has no key to start it, so it is not one of the choices.
+                    for (i, m) in macros.iter().enumerate().filter(|(_, m)| m.mode != Mode::Snap) {
+                        let mut line = egui::text::LayoutJob::default();
+                        line.append(&m.name, 0.0, font(14.0, INK));
+                        line.append(&m.trigger, 10.0, font(11.5, MUTED));
+                        let here = m.trigger.eq_ignore_ascii_case(name);
+                        let choice = ui.selectable_label(here, line);
+                        // Read out as what it does, not as the name run into the key it has now.
+                        let says = format!("Put {} on {name}", m.name);
+                        choice.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, here, &says));
+                        if choice.clicked() {
+                            dropped = Some((i, input));
+                            ui.memory_mut(|memory| memory.close_popup());
+                        }
+                    }
+                });
+                if macros.iter().all(|m| m.mode == Mode::Snap) {
+                    ui.label(RichText::new("No macro to put here yet.").color(MUTED));
+                }
+            });
+        }
         if !carried {
             response.on_hover_text(&said);
         }
@@ -2661,17 +2830,49 @@ fn board(ui: &mut Ui, macros: &[Macro], awake: bool, carried: bool) -> Option<(u
         let has = glide(ctx, id.with("has"), 0.0, f32::from(!starts.is_empty()));
         let down = if calm() { 0.0 } else { glide(ctx, id.with("down"), 0.0, f32::from(over)) };
         let hover = glide(ctx, id.with("hover"), 0.0, f32::from(pointed && takes.is_some()));
+        let ring = glide(ctx, id.with("ring"), 0.0, f32::from(over || (!shown.is_empty() && shown.eq_ignore_ascii_case(name))));
         // A key with a macro on it stands a little taller than the rest.
         let rect = rect.with_min_y(rect.top() - 2.0 * has);
         let mut painter = ui.painter().clone();
         painter.multiply_opacity(if takes.is_some() { 1.0 } else { 0.4 });
-        let size = (unit * 0.32).clamp(8.0, 12.0);
-        paint_cap(&painter, rect, label, size, 3.0 + 2.0 * has, down, lit.max(0.16 * hover).max(0.3 * f32::from(over)));
-        if has > 0.0 && lit < 1.0 {
-            painter.rect_stroke(rect, 5.0, Stroke::new(1.0_f32, MUTED.gamma_multiply(has * (1.0 - lit))), StrokeKind::Inside);
+        // A key whose macro is on is lit from under, faintly, in the colours of Lore's mark, which drift across the
+        // board as they do across the mark.
+        let middle = rect.center();
+        let glow = mark_colour((middle.x - left) / (WIDE * unit), (middle.y - area.top()) / area.height(), t);
+        if lit > 0.0 {
+            let light = |blur: f32, drop: f32, strength: f32| {
+                let (offset, blur) = ([0, (drop * unit) as i8], (blur * unit) as u8);
+                egui::Shape::from(egui::epaint::Shadow { offset, blur, spread: 1, color: glow.gamma_multiply(strength * lit) }.as_shape(rect, round))
+            };
+            glows.borrow_mut().push(light(0.3, 0.0, 0.4));
         }
-        if over {
-            painter.rect_stroke(rect.expand(2.0), 7.0, Stroke::new(1.5_f32, INK), StrokeKind::Outside);
+        let (cap, ink) = paint_cap(&painter, rect, round, 3.0 + 2.0 * has, down, lit, hover.max(f32::from(over)), Some(glow));
+        if has > 0.0 && lit < 1.0 {
+            painter.rect_stroke(cap, round, Stroke::new(1.0_f32, MUTED.gamma_multiply(has * (1.0 - lit))), StrokeKind::Inside);
+        }
+        if ring > 0.0 {
+            painter.rect_stroke(rect.expand(2.0), round + 2, Stroke::new(1.5_f32, INK.gamma_multiply(ring)), StrokeKind::Outside);
+        }
+        // What is on the cap: a drawn sign for the keys that have one, or else its letters.
+        let (mid, s, stroke) = (cap.center(), unit / 36.0, Stroke::new(1.4_f32, ink));
+        let line = |points: [(f32, f32); 3]| {
+            painter.add(egui::Shape::line(points.into_iter().map(|(x, y)| mid + vec2(x, y) * s).collect(), stroke));
+        };
+        match name {
+            "Up" => line([(-3.5, 1.8), (0.0, -1.8), (3.5, 1.8)]),
+            "Down" => line([(-3.5, -1.8), (0.0, 1.8), (3.5, -1.8)]),
+            "Left" => line([(1.8, -3.5), (-1.8, 0.0), (1.8, 3.5)]),
+            "Right" => line([(-1.8, -3.5), (1.8, 0.0), (-1.8, 3.5)]),
+            "LWin" | "RWin" => {
+                for (x, y) in [(-2.2, -2.2), (2.2, -2.2), (-2.2, 2.2), (2.2, 2.2)] {
+                    painter.rect_filled(Rect::from_center_size(mid + vec2(x, y) * s, Vec2::splat(3.2 * s)), 0.5, ink);
+                }
+            }
+            "Menu" => [-3.0, 0.0, 3.0].into_iter().for_each(|y| line([(-3.5, y), (0.0, y), (3.5, y)])),
+            _ => {
+                let size = if label.chars().count() == 1 { letters } else { words };
+                painter.with_clip_rect(cap.intersect(painter.clip_rect())).text(mid, Align2::CENTER_CENTER, label, FontId::proportional(size), ink);
+            }
         }
         if let (true, true, Some(input)) = (over, released, takes)
             && let Some(i) = egui::DragAndDrop::payload::<usize>(ctx)
@@ -2679,25 +2880,47 @@ fn board(ui: &mut Ui, macros: &[Macro], awake: bool, carried: bool) -> Option<(u
             dropped = Some((*i, input));
         }
     };
+    // The tray the keys stand in.
+    let tray = Rect::from_min_size(pos2(left, area.top()), vec2(18.5 * unit + 2.0 * RIM, area.height()));
+    ui.painter().rect(tray, 12.0, WELL, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+    let under = ui.painter().add(egui::Shape::Noop);
     for (row, keys) in BOARD.iter().enumerate() {
-        let mut x = left;
+        let mut x = tray.left() + RIM;
+        let y = tray.top() + RIM + row as f32 * unit + if row > 0 { apart } else { 0.0 };
         for &(name, label, wide) in *keys {
-            let cell = Rect::from_min_size(pos2(x, area.top() + 4.0 + row as f32 * unit), vec2(wide * unit, unit));
+            let cell = Rect::from_min_size(pos2(x, y), vec2(wide * unit, unit));
             x += wide * unit;
             if !name.is_empty() {
-                key(cell.shrink(1.5), name, if label.is_empty() { name } else { label });
+                key(cell.shrink(1.5), corner.into(), name, if label.is_empty() { name } else { label });
             }
         }
     }
-    // The mouse: its body, then its buttons on it.
-    let body = Rect::from_min_size(pos2(left + 19.1 * unit, area.top() + 4.0 + 0.6 * unit), vec2(3.0, 4.8) * unit);
-    // Squarer at the buttons than at the palm.
-    let (top, palm) = ((0.5 * unit) as u8, (1.4 * unit) as u8);
-    let round = egui::CornerRadius { nw: top, ne: top, sw: palm, se: palm };
-    ui.painter().rect(body, round, WELL, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
-    for (name, label, [x, y, wide, tall]) in MOUSE_KEYS {
-        key(Rect::from_min_size(body.min + vec2(x, y) * unit, vec2(wide, tall) * unit), name, label);
-    }
+    ui.painter().set(under, egui::Shape::Vec(glows.take()));
+    // The mouse, from above: its shell, the two buttons that follow its shoulders, the wheel in its slot between
+    // them, and the side buttons on its left edge.
+    let shell = Rect::from_center_size(pos2(tray.right() + 2.45 * unit, area.center().y), vec2(2.9, 5.0) * unit);
+    let (shoulder, palm) = ((1.15 * unit) as u8, (1.45 * unit) as u8);
+    let round = egui::CornerRadius { nw: shoulder, ne: shoulder, sw: palm, se: palm };
+    let painter = ui.painter().clone();
+    painter.add(egui::epaint::Shadow { offset: [0, 4], blur: 10, spread: 0, color: Color32::from_black_alpha(120) }.as_shape(shell, round));
+    painter.rect_filled(shell.translate(vec2(0.0, 3.0)), round, Color32::BLACK);
+    painter.rect(shell, round, Color32::from_gray(0x17), Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+    let under = painter.add(egui::Shape::Noop);
+    let (mid, seam, split) = (shell.center().x, 3.0, shell.top() + 2.05 * unit);
+    let button = |from: f32, to: f32| Rect::from_min_max(pos2(from, shell.top() + seam), pos2(to, split));
+    let fitted = shoulder.saturating_sub(seam as u8);
+    key(button(shell.left() + seam, mid - 1.5), egui::CornerRadius { nw: fitted, ne: corner, sw: corner, se: corner }, "Mouse1", "L");
+    key(button(mid + 1.5, shell.right() - seam), egui::CornerRadius { nw: corner, ne: fitted, sw: corner, se: corner }, "Mouse2", "R");
+    let wheel = Rect::from_center_size(pos2(mid, shell.top() + 0.95 * unit), vec2(0.4, 1.1) * unit);
+    painter.rect_filled(wheel.expand(seam), 0.2 * unit + seam, Color32::from_gray(0x17));
+    key(wheel, ((0.2 * unit) as u8).into(), "Mouse3", "");
+    // The side buttons sit over its left edge, the forward one above the back one.
+    let side = |y: f32| Rect::from_min_size(shell.min + vec2(-0.2, y) * unit, vec2(0.5, 0.82) * unit);
+    key(side(2.3), ((0.2 * unit) as u8).into(), "Mouse5", "5");
+    key(side(3.22), ((0.2 * unit) as u8).into(), "Mouse4", "4");
+    painter.set(under, egui::Shape::Vec(glows.take()));
+    // Lore's mark on the palm, as a mouse wears its maker's.
+    paint_mark(&painter, Rect::from_center_size(pos2(mid, shell.top() + 3.7 * unit), Vec2::splat(0.95 * unit)), t, 0.85, None);
     dropped
 }
 
@@ -2721,6 +2944,8 @@ fn loader(ui: &mut Ui, t: f32, into: f32, what: &str) {
 /// changed in the maker, published, or removed; or it was taken hold of, to be carried to a key.
 struct Acted {
     drag: bool,
+    /// Its pin was pressed, to keep it at the top of the list or let it go from there.
+    pin: bool,
     changed: bool,
     bind: bool,
     share: bool,
@@ -2745,7 +2970,7 @@ fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f
     let mid = rect.center().y;
 
     let switch = Rect::from_min_size(pos2(rect.left() + 18.0, mid - 11.0), vec2(38.0, 22.0));
-    let changed = toggle_at(&ui, switch, key.with("switch"), &mut m.enabled, &m.name).changed();
+    let changed = mark_toggle_at(&ui, switch, key.with("switch"), &mut m.enabled, &m.name).changed();
     // A macro that is off steps back.
     let live = glide(ui.ctx(), key.with("live"), f32::from(m.enabled), f32::from(m.enabled));
 
@@ -2760,6 +2985,14 @@ fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f
     let edit = publish.translate(vec2(-30.0, 0.0));
     let edited = icon_button_at(&ui, edit, key.with("edit"), Icon::Edit, &format!("Edit {}", m.name));
     let edited = edited.on_hover_text("Change it in the macro maker").clicked();
+    let pin = edit.translate(vec2(-30.0, 0.0));
+    let (icon, what, about) =
+        if m.pinned { (Icon::Pinned, "Unpin", "Let it go from the top of the list") } else { (Icon::Pin, "Pin", "Keep it at the top of the list") };
+    let pinned = icon_button_at(&ui, pin, key.with("pin"), icon, &format!("{what} {}", m.name)).on_hover_text(about).clicked();
+    if m.pinned {
+        // A pin that is in stays lit.
+        paint_icon(&ui, pin.center(), Icon::Pinned, INK, 1.0);
+    }
     let label = if waiting {
         "Press a key"
     } else if m.trigger.is_empty() {
@@ -2768,7 +3001,7 @@ fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f
         m.trigger.as_str()
     };
     let width = if snap { 0.0 } else { key_width(&ui, label) };
-    let cap = Rect::from_min_size(pos2(edit.left() - 10.0 - width, mid - 13.0), vec2(width, 26.0));
+    let cap = Rect::from_min_size(pos2(pin.left() - 10.0 - width, mid - 13.0), vec2(width, 26.0));
     let bind = !snap && key_button_at(&ui, cap, key.with("key"), label, waiting).on_hover_text("Change the key that fires this macro").clicked();
 
     let name = Rect::from_min_max(pos2(switch.right() + 14.0, rect.top()), pos2((switch.right() + 204.0).min(cap.left() - 12.0), rect.bottom()));
@@ -2813,7 +3046,7 @@ fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f
             words.text(line.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, &why, FontId::proportional(12.5), INK);
         }
     }
-    Acted { drag, changed, bind, share: shared, edit: edited, publish: published, remove: removed }
+    Acted { drag, changed, bind, pin: pinned, share: shared, edit: edited, publish: published, remove: removed }
 }
 
 /// One macro in Discovery: its badge, what it is called and who made it. Returns whether Add was
@@ -2879,6 +3112,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_saved_picture_step_is_read_back_whether_or_not_it_has_times() {
+        struct Kept(std::collections::HashMap<String, String>);
+        impl eframe::Storage for Kept {
+            fn get_string(&self, key: &str) -> Option<String> {
+                self.0.get(key).cloned()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                self.0.insert(key.into(), value);
+            }
+            fn flush(&mut self) {}
+        }
+        let mut kept = Kept(Default::default());
+        let timed = Sight { glide: 0, timeout: 5000, ..Sight::of("abc".into()) };
+        let steps = vec![Step::Image(Sight::of("abc".into())), Step::Image(timed), Step::Wait(40)];
+        eframe::set_value(&mut kept, "steps", &steps);
+        assert_eq!(eframe::get_value::<Vec<Step>>(&kept, "steps"), Some(steps), "{:?}", kept.0);
+        // As a library from before a picture step had times holds one: were it not read, the library would be lost.
+        kept.0.insert("old".into(), r#"[image("abc"),wait(40)]"#.into());
+        assert_eq!(eframe::get_value::<Vec<Step>>(&kept, "old"), Some(vec![Step::Image(Sight::of("abc".into())), Step::Wait(40)]));
+    }
+
+    #[test]
     fn a_key_starts_one_macro_at_a_time() {
         let make = |name: &str, trigger: &str, enabled| Macro { name: name.into(), trigger: trigger.into(), enabled, ..Macro::default() };
         let mut macros = vec![make("Infinite Slides", "Mouse4", true), make("Crouch", "Mouse5", true), make("Double jump", "Mouse4", true)];
@@ -2916,13 +3171,20 @@ mod tests {
     }
 
     #[test]
+    fn pinned_macros_come_first_in_the_order_they_had() {
+        let make = |pinned| Macro { pinned, ..Macro::default() };
+        assert_eq!(pinned_first(&[make(false), make(true), make(false), make(true)]), [1, 3, 0, 2]);
+        assert_eq!(pinned_first(&[make(false), make(false)]), [0, 1]);
+    }
+
+    #[test]
     fn a_carried_step_takes_the_place_it_has_passed() {
         let middles = [50.0, 150.0, 250.0];
         assert_eq!([place(120.0, 1, &middles), place(49.0, 1, &middles), place(251.0, 1, &middles)], [1, 0, 2]);
         // There is nowhere past either end.
         assert_eq!([place(-40.0, 0, &middles), place(900.0, 2, &middles), place(10.0, 0, &[50.0])], [0, 2, 0]);
         // Every key drawn on the keyboard is one Lore knows.
-        let drawn = BOARD.iter().flat_map(|row| row.iter()).map(|key| key.0).chain(MOUSE_KEYS.iter().map(|key| key.0));
+        let drawn = BOARD.iter().flat_map(|row| row.iter()).map(|key| key.0);
         assert_eq!(drawn.filter(|name| !name.is_empty() && Input::named(name).is_none()).collect::<Vec<_>>(), Vec::<&str>::new());
         // No row is wider than the 15 keys of the main block, a gap, and the 3 beside it.
         assert!(BOARD.iter().all(|row| (15.0..=18.5).contains(&row.iter().map(|key| key.2).sum::<f32>())));

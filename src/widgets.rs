@@ -149,6 +149,12 @@ fn feel(ui: &Ui, response: &Response) -> (f32, f32) {
     (hover, if calm() { 0.0 } else { press })
 }
 
+/// The colour of Lore's mark at a point of the unit square, `t` seconds into its drift.
+pub fn mark_colour(x: f32, y: f32, t: f32) -> Color32 {
+    let [r, g, b] = logo::color(x, y, t).map(|c| (c * 255.0) as u8);
+    Color32::from_rgb(r, g, b)
+}
+
 /// The outline a widget wears while the keyboard is on it.
 fn ring(ui: &Ui, rect: Rect, radius: f32, response: &Response) {
     if response.has_focus() {
@@ -251,6 +257,9 @@ pub enum Icon {
     Snap,
     /// A keyboard: show or hide the one under the library.
     Keys,
+    /// A drawing pin: keep it at the top of the list. Filled in once it is pinned.
+    Pin,
+    Pinned,
 }
 
 /// Draws an icon about 13 points across, centred on `at`, all in one stroke weight. `drawn` 0 to 1 is how much
@@ -319,6 +328,18 @@ pub fn paint_icon(ui: &Ui, at: Pos2, icon: Icon, ink: Color32, drawn: f32) {
                 line((5.5 * way, y), (2.5 * way, y - 2.6));
                 line((5.5 * way, y), (2.5 * way, y + 2.6));
             }
+        }
+        Icon::Pin | Icon::Pinned => {
+            // Its head, the collar under that, and the point.
+            let head = Rect::from_min_max(at + vec2(-2.6, -6.0), at + vec2(2.6, -2.0));
+            let collar = [(-2.6, -2.0), (2.6, -2.0), (4.8, 0.8), (-4.8, 0.8)].map(|(x, y)| at + vec2(x, y));
+            if matches!(icon, Icon::Pinned) {
+                painter.rect_filled(head, 1.0, ink);
+                painter.add(egui::Shape::convex_polygon(collar.to_vec(), ink, egui::Stroke::NONE));
+            }
+            painter.rect_stroke(head, 1.0, stroke, StrokeKind::Middle);
+            painter.add(egui::Shape::closed_line(collar.to_vec(), stroke));
+            line((0.0, 0.8), (0.0, 6.2));
         }
         Icon::Keys => {
             painter.rect_stroke(Rect::from_center_size(at, vec2(14.0, 10.0)), 2.5, stroke, StrokeKind::Middle);
@@ -398,6 +419,15 @@ pub fn icon_button_at(ui: &Ui, rect: Rect, id: Id, icon: Icon, label: &str) -> R
 
 /// A switch. It reports a change the way a checkbox does.
 pub fn toggle_at(ui: &Ui, rect: Rect, id: Id, on: &mut bool, label: &str) -> Response {
+    switch(ui, rect, id, on, label, false)
+}
+
+/// A switch whose track, while it is on, is in the drifting colours of Lore's mark.
+pub fn mark_toggle_at(ui: &Ui, rect: Rect, id: Id, on: &mut bool, label: &str) -> Response {
+    switch(ui, rect, id, on, label, true)
+}
+
+fn switch(ui: &Ui, rect: Rect, id: Id, on: &mut bool, label: &str, coloured: bool) -> Response {
     let mut response = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     if response.clicked() {
         *on = !*on;
@@ -407,7 +437,22 @@ pub fn toggle_at(ui: &Ui, rect: Rect, id: Id, on: &mut bool, label: &str) -> Res
     let (hover, press) = feel(ui, &response);
     let how_on = glide(ui.ctx(), id.with("on"), f32::from(*on), f32::from(*on));
     let radius = rect.height() / 2.0;
-    ui.painter().rect_filled(rect, radius, LINE.lerp_to_gamma(RAISED_LIT, hover).lerp_to_gamma(PAPER, how_on));
+    let off = LINE.lerp_to_gamma(RAISED_LIT, hover);
+    if coloured && how_on > 0.0 {
+        // A shape is filled with one colour, so the track is drawn in thin upright strips, each in its own.
+        const STRIP: f32 = 2.0;
+        let t = if calm() { 0.0 } else { ui.input(|i| i.time) as f32 };
+        // A point more all round, so the soft edge of the track is not cut off.
+        let (room, mut x) = (rect.expand(1.0), rect.left() - 1.0);
+        while x < room.right() {
+            let strip = Rect::from_min_max(pos2(x, room.top()), pos2((x + STRIP).min(room.right()), room.bottom()));
+            let colour = mark_colour((x - rect.left()) / rect.width(), 0.5, t);
+            ui.painter().with_clip_rect(strip.intersect(ui.clip_rect())).rect_filled(rect, radius, off.lerp_to_gamma(colour, how_on));
+            x += STRIP;
+        }
+    } else {
+        ui.painter().rect_filled(rect, radius, off.lerp_to_gamma(PAPER, how_on));
+    }
     ring(ui, rect, radius, &response);
     // The knob spreads toward the middle while it is held, as if under a thumb.
     let (x, half, spread) = (egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on), radius - 3.5, 5.0 * press);
@@ -415,7 +460,7 @@ pub fn toggle_at(ui: &Ui, rect: Rect, id: Id, on: &mut bool, label: &str) -> Res
         pos2(x - half - spread * how_on, rect.center().y - half),
         pos2(x + half + spread * (1.0 - how_on), rect.center().y + half),
     );
-    // White on the dark track while it is off, black on the white one while it is on.
+    // White on the dark track while it is off, black on the white or coloured one while it is on.
     ui.painter().rect_filled(knob, half, INK.lerp_to_gamma(GROUND, how_on));
     response
 }
@@ -438,17 +483,32 @@ fn paint_key(painter: &egui::Painter, rect: Rect, text: &str, down: f32, lit: f3
 }
 
 /// A key on the picture of the keyboard, standing `tall` points off the board: its sides show under the cap, and
-/// its shadow under those. `down` and `lit` are as for any key, and `size` is that of its letters.
-pub fn paint_cap(painter: &egui::Painter, rect: Rect, text: &str, size: f32, tall: f32, down: f32, lit: f32) {
-    let face = RAISED_LIT.lerp_to_gamma(PAPER, lit);
-    painter.rect_filled(rect.translate(vec2(0.0, 2.0)), 5.0, Color32::from_black_alpha(150));
-    // The sides are the cap's own colour in shade.
-    painter.rect_filled(rect, 5.0, face.lerp_to_gamma(Color32::BLACK, 0.55));
+/// a soft shadow under those. `down` 0 to 1 sinks it, `lit` whitens it and `hover` lifts its grey a little. A lit
+/// cap with a `glow` under it takes the light on its sides. Returns the cap's top, and the ink for what is
+/// written on it.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_cap(
+    painter: &egui::Painter,
+    rect: Rect,
+    round: egui::CornerRadius,
+    tall: f32,
+    down: f32,
+    lit: f32,
+    hover: f32,
+    glow: Option<Color32>,
+) -> (Rect, Color32) {
+    let face = RAISED.lerp_to_gamma(RAISED_LIT, hover).lerp_to_gamma(PAPER, lit);
+    let shadow = egui::epaint::Shadow { offset: [0, 3], blur: 6, spread: 0, color: Color32::from_black_alpha(110) };
+    painter.add(shadow.as_shape(rect, round));
+    // The sides are the cap's own colour in shade, or the colour of the light coming up from under it.
+    let shade = face.lerp_to_gamma(Color32::BLACK, 0.5);
+    painter.rect_filled(rect, round, glow.map_or(shade, |glow| shade.lerp_to_gamma(glow, 0.6 * lit)));
     let cap = Rect::from_min_max(rect.min + vec2(0.0, tall * down), rect.max - vec2(0.0, tall * (1.0 - down)));
-    painter.rect_filled(cap, 5.0, face);
+    painter.rect_filled(cap, round, face);
     // Light catches its top edge.
-    painter.hline(cap.x_range().shrink(4.0), cap.top() + 0.5, Stroke::new(1.0_f32, Color32::from_white_alpha(26)));
-    painter.text(cap.center(), Align2::CENTER_CENTER, text, FontId::proportional(size), if lit > 0.5 { GROUND } else { INK });
+    let inset = f32::from(round.nw.max(round.ne)) * 0.8;
+    painter.hline(cap.x_range().shrink(inset), cap.top() + 0.5, Stroke::new(1.0_f32, Color32::from_white_alpha(22)));
+    (cap, if lit > 0.5 { GROUND } else { MUTED.lerp_to_gamma(INK, hover) })
 }
 
 /// A key cap that can be pressed, for the key that fires a macro. While `waiting` for the new key its outline
@@ -494,17 +554,22 @@ const CELLS: usize = 4;
 /// and the rest in white. It is laid out in window coordinates, so it does not jump as the sidebar opens and
 /// closes. One texture that repeats does the whole page, which costs a frame next to nothing.
 pub fn paint_monogram(ui: &Ui, t: f32) {
+    ui.painter().add(monogram(ui.ctx(), ui.clip_rect(), 0.into(), t, 1.0));
+}
+
+/// That pattern over `rect`, as a shape to paint, with its marks at `scale` times the size they are behind the
+/// page.
+pub fn monogram(ctx: &egui::Context, rect: Rect, round: egui::CornerRadius, t: f32, scale: f32) -> egui::Shape {
     let id = Id::new("monogram");
-    let texture = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let made = ui.ctx().load_texture("monogram", monogram_tile(), egui::TextureOptions::LINEAR_REPEAT);
-        ui.ctx().data_mut(|d| d.insert_temp(id, made.clone()));
+    let texture = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let made = ctx.load_texture("monogram", monogram_tile(), egui::TextureOptions::LINEAR_REPEAT);
+        ctx.data_mut(|d| d.insert_temp(id, made.clone()));
         made
     });
-    let rect = ui.clip_rect();
     let drift = if calm() { Vec2::ZERO } else { vec2(9.0, 5.0) * t };
-    let span = TILE * CELLS as f32;
+    let span = TILE * CELLS as f32 * scale;
     let uv = Rect::from_min_max(((rect.min.to_vec2() - drift) / span).to_pos2(), ((rect.max.to_vec2() - drift) / span).to_pos2());
-    ui.painter().image(texture.id(), rect, uv, Color32::WHITE);
+    egui::epaint::RectShape::filled(rect, round, Color32::WHITE).with_texture(texture.id(), uv).into()
 }
 
 /// The pattern's texture, at one and a half times the size it is shown, already as faint as it is drawn. About
