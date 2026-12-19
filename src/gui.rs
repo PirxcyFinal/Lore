@@ -9,6 +9,7 @@ use crate::discord::Discord;
 use crate::engine::{Capture, Engine, Event, Recording};
 use crate::instance::{self, Claim};
 use crate::logo;
+use crate::look;
 use crate::macros::{self, Input, Macro, Mode, Step};
 use crate::settings::{self, Bind};
 use crate::tray;
@@ -518,10 +519,29 @@ impl App {
         if let Some(own) = macros::bundled().into_iter().find(|own| own.plays_like(m)) {
             return self.say(ctx, format!("This plays the same as \"{}\", which comes with Lore and is already in Discovery.", own.name), true);
         }
+        if m.steps.iter().any(|step| matches!(step, Step::Image(_))) {
+            return self.say(ctx, "A macro that clicks an image can't go in Discovery yet. Save it as a file to share it.", true);
+        }
         let m = Macro { author: login.name.clone(), verified: false, avatar: String::new(), ..m.clone() };
         let token = login.token.clone();
         self.say(ctx, format!("Publishing {}...", m.name), false);
         self.call(ctx, move || Reply::Published(api::publish(&token, &m)));
+    }
+
+    /// Asks for a PNG file and makes it the picture step `at` clicks, or that of a new step at the end.
+    fn pick_image(&mut self, ctx: &egui::Context, at: Option<usize>) {
+        let dialog = rfd::FileDialog::new().set_title("Pick the image to click").add_filter("PNG image", &["png"]);
+        let Some(file) = dialog.pick_file() else { return };
+        match std::fs::read(&file).map_err(|why| why.to_string()).and_then(|png| look::text(&png)) {
+            Ok(png) => {
+                let steps = &mut self.draft().steps;
+                match at.and_then(|i| steps.get_mut(i)) {
+                    Some(step) => *step = Step::Image(png),
+                    None => steps.push(Step::Image(png)),
+                }
+            }
+            Err(why) => self.say(ctx, format!("Could not use {}: {}.", file.display(), why.replacen("its image", "the image", 1)), true),
+        }
     }
 
     /// Runs `job` (a call to Lore's API) on a thread of its own; its answer is taken in `take_replies`.
@@ -1060,6 +1080,8 @@ impl App {
         options.extend(Input::every().map(|input| (input.name().to_owned(), input.name().to_owned())));
         let (mut bind, mut made, mut record, mut stop, recorded) = (false, None, false, false, self.recorded);
         let mut bind_switch = false;
+        // An image step that wants a picture picked: one that is there, or a new one at the end.
+        let mut image: Option<Option<usize>> = None;
         let waiting_login = self.logging_in.is_some();
         // The verdict and the ways out stay in reach under the steps, however many there are.
         egui::TopBottomPanel::bottom("maker actions").frame(Frame::new()).show_separator_line(false).show_inside(ui, |ui| {
@@ -1178,7 +1200,19 @@ impl App {
             });
             ui.add_space(12.0);
             card(ui, |ui| {
-                ui.label(RichText::new("Steps").size(17.0));
+                // Recording sits by the title: the ways to add a step fill the row under the steps.
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Steps").size(17.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if recorded.is_some() {
+                            stop = button(ui, Some(Icon::Record), "Stop recording", Kind::Primary).clicked();
+                        } else {
+                            record = button(ui, Some(Icon::Record), "Record keys", Kind::Plain)
+                                .on_hover_text("Play the keys, in Rivals or here, and they become steps with their timing")
+                                .clicked();
+                        }
+                    });
+                });
                 let about = "They run left to right, and the wait between two steps sits in the gap. A key can be one of your binds, \
                              so it presses whatever key each player has on it.";
                 ui.label(RichText::new(about).color(MUTED));
@@ -1301,6 +1335,61 @@ impl App {
                                         let under = pos2(body.center().x, fields.bottom() + 13.0);
                                         inside.painter().text(under, Align2::CENTER_CENTER, "Moves the mouse", FontId::proportional(11.5), MUTED);
                                     }
+                                    Step::Scroll(notches) => {
+                                        // Which way, as a key that flips it, and how far beside it.
+                                        let row = Rect::from_center_size(body.center() - vec2(0.0, 9.0), vec2(body.width(), 28.0));
+                                        let way = if *notches < 0 { "Up" } else { "Down" };
+                                        let cap = Rect::from_min_size(row.left_top() + vec2(14.0, 0.0), vec2(58.0, 28.0));
+                                        let flip = key_button_at(&inside, cap, Id::new(("scroll way", i)), way, false);
+                                        if flip.on_hover_text("Scroll the other way").clicked() {
+                                            *notches = -*notches;
+                                        }
+                                        let mut far = notches.abs();
+                                        let field =
+                                            Rect::from_min_max(pos2(cap.right() + 8.0, row.top() + 2.0), pos2(row.right() - 8.0, row.bottom() - 2.0));
+                                        let most = macros::SCROLL as i32;
+                                        let dragged = inside.put(field, egui::DragValue::new(&mut far).range(1..=most).speed(0.1).suffix(" notches"));
+                                        dragged.widget_info(|| {
+                                            egui::WidgetInfo::labeled(egui::WidgetType::DragValue, true, format!("Step {} notches", i + 1))
+                                        });
+                                        *notches = if *notches < 0 { -far } else { far };
+                                        let under = pos2(body.center().x, row.bottom() + 11.0);
+                                        inside.painter().text(
+                                            under,
+                                            Align2::CENTER_CENTER,
+                                            "Turns the mouse wheel",
+                                            FontId::proportional(11.5),
+                                            MUTED,
+                                        );
+                                    }
+                                    Step::Image(png) => {
+                                        let place = Rect::from_center_size(body.center() - vec2(0.0, 9.0), vec2(body.width(), 32.0));
+                                        let picked = match thumb(inside.ctx(), png) {
+                                            // The picture itself, as large as fits, is the button that picks another.
+                                            Some(texture) => {
+                                                let size = texture.size_vec2();
+                                                let fit = size * (place.width() / size.x).min(place.height() / size.y).min(1.0);
+                                                let named = format!("Step {} image, {} by {} pixels. Pick another", i + 1, size.x, size.y);
+                                                let button = inside.interact(place, Id::new(("image", i)), Sense::click());
+                                                button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &named));
+                                                let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                                                inside.painter().image(
+                                                    texture.id(),
+                                                    Rect::from_center_size(place.center(), fit),
+                                                    whole,
+                                                    Color32::WHITE,
+                                                );
+                                                button.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Pick another image")
+                                            }
+                                            None => key_button_at(&inside, place, Id::new(("image", i)), "Pick an image", false),
+                                        };
+                                        if picked.clicked() {
+                                            image = Some(Some(i));
+                                        }
+                                        let under = pos2(body.center().x, place.bottom() + 13.0);
+                                        let about = "Clicks it once it is on screen";
+                                        inside.painter().text(under, Align2::CENTER_CENTER, about, FontId::proportional(11.5), MUTED);
+                                    }
                                     Step::Wait(_) => {}
                                 }
                             }
@@ -1326,25 +1415,23 @@ impl App {
                     None => {}
                 }
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if button(ui, Some(Icon::Plus), "Add a key", Kind::Plain).clicked() {
                         draft.steps.push(Step::Tap("Space".into()));
                     }
                     if button(ui, Some(Icon::Plus), "Add a wait", Kind::Plain).clicked() {
                         draft.steps.push(Step::Wait(20));
                     }
-                    if button(ui, Some(Icon::Plus), "Add a mouse move", Kind::Quiet).clicked() {
+                    if button(ui, Some(Icon::Plus), "Add a move", Kind::Quiet).on_hover_text("Moves the mouse").clicked() {
                         draft.steps.push(Step::Move(0, 0));
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if recorded.is_some() {
-                            stop = button(ui, Some(Icon::Record), "Stop recording", Kind::Primary).clicked();
-                        } else {
-                            record = button(ui, Some(Icon::Record), "Record keys", Kind::Plain)
-                                .on_hover_text("Play the keys, in Rivals or here, and they become steps with their timing")
-                                .clicked();
-                        }
-                    });
+                    if button(ui, Some(Icon::Plus), "Add a scroll", Kind::Quiet).on_hover_text("Turns the mouse wheel up or down").clicked() {
+                        draft.steps.push(Step::Scroll(1));
+                    }
+                    let add = button(ui, Some(Icon::Plus), "Add an image", Kind::Quiet);
+                    if add.on_hover_text("Snip it off your screen with Win+Shift+S, then pick the file here").clicked() {
+                        image = Some(None);
+                    }
                 });
                 if let Some(count) = recorded {
                     // A dot that breathes while it listens.
@@ -1379,6 +1466,9 @@ impl App {
         if bind_switch {
             self.binding = Some(Target::Switch);
             self.engine.capture();
+        }
+        if let Some(at) = image {
+            self.pick_image(ui.ctx(), at);
         }
         if record {
             self.engine.record();
@@ -2173,7 +2263,22 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 /// What each kind of step is called in the maker, in the order `kind_of` numbers them.
-const KINDS: [&str; 5] = ["Tap", "Hold down", "Let go", "Wait", "Move the mouse"];
+const KINDS: [&str; 7] = ["Tap", "Hold down", "Let go", "Wait", "Move the mouse", "Click image", "Scroll"];
+
+/// The picture of an image step, to draw in the maker. None if there is none yet.
+// shortcut: a picture stays in memory until Lore closes, even once its step is gone; they are small and few.
+fn thumb(ctx: &egui::Context, png: &str) -> Option<egui::TextureHandle> {
+    let id = Id::new(("image step", png));
+    if let Some(known) = ctx.data(|data| data.get_temp::<Option<egui::TextureHandle>>(id)) {
+        return known;
+    }
+    let made = look::Picture::read(png).ok().map(|picture| {
+        let pixels = egui::ColorImage::from_rgba_unmultiplied([picture.width, picture.height], &picture.rgba);
+        ctx.load_texture("image step", pixels, egui::TextureOptions::LINEAR)
+    });
+    ctx.data_mut(|data| data.insert_temp(id, made.clone()));
+    made
+}
 
 fn kind_of(step: &Step) -> usize {
     match step {
@@ -2182,6 +2287,8 @@ fn kind_of(step: &Step) -> usize {
         Step::Up(_) => 2,
         Step::Wait(_) => 3,
         Step::Move(..) => 4,
+        Step::Image(_) => 5,
+        Step::Scroll(_) => 6,
     }
 }
 
@@ -2196,7 +2303,9 @@ fn with_kind(step: &Step, kind: usize) -> Step {
         1 => Step::Down(key),
         2 => Step::Up(key),
         3 => Step::Wait(20),
-        _ => Step::Move(0, 0),
+        4 => Step::Move(0, 0),
+        5 => Step::Image(String::new()),
+        _ => Step::Scroll(1),
     }
 }
 

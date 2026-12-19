@@ -6,10 +6,11 @@
 //! keys Lore presses are left out, so a macro that taps C does not make C, the trigger of another, look let go. The window talks to this through `Engine`: it hands over the enabled macros, flips the master
 //! switch, and asks for the next key pressed when a trigger is being rebound.
 
+use crate::look;
 use crate::macros::{Input, Macro, Mode, Step};
 #[cfg(not(windows))]
 use device_query::{DeviceQuery, DeviceState};
-use enigo::{Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -583,7 +584,15 @@ enum Act {
     Send(Input, Direction),
     Wait(Duration),
     Move(i32, i32),
+    Scroll(i32),
+    /// Wait for this picture to be on the screen, then click it.
+    Find(look::Picture),
 }
+
+/// How long between two looks at the screen for a picture, and how long the pointer rests on one before and
+/// during its click, for the game to take it in.
+const LOOK: Duration = Duration::from_millis(100);
+const SETTLE: Duration = Duration::from_millis(30);
 
 /// One watched macro.
 struct Slot {
@@ -610,6 +619,8 @@ impl Slot {
             Step::Tap(k) => key(k, Direction::Click),
             Step::Wait(ms) => Some(Act::Wait(Duration::from_millis(*ms))),
             Step::Move(x, y) => Some(Act::Move(*x, *y)),
+            Step::Scroll(n) => Some(Act::Scroll(*n)),
+            Step::Image(png) => look::Picture::read(png).ok().map(Act::Find),
         });
         let switch = if m.switch.is_empty() { None } else { Some(Input::named(&m.switch)?) };
         Some(Slot {
@@ -662,8 +673,12 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
         if let Some(macros) = incoming.try_iter().last() {
             slots.iter().for_each(|s| s.stop.store(true, Relaxed));
             slots = macros.iter().filter_map(Slot::new).collect();
-            pressed =
-                slots.iter().flat_map(|s| s.acts.iter()).filter_map(|act| if let Act::Send(input, _) = act { Some(*input) } else { None }).collect();
+            let presses = |act: &Act| match act {
+                Act::Send(input, _) => Some(*input),
+                Act::Find(_) => Some(Input::Mouse(0)),
+                _ => None,
+            };
+            pressed = slots.iter().flat_map(|s| s.acts.iter()).filter_map(presses).collect();
         }
         let capturing = *shared.capture.lock().unwrap() == Capture::Waiting;
         let recording = matches!(*shared.record.lock().unwrap(), Record::On(_));
@@ -771,7 +786,10 @@ fn rest(until: Instant, stop: &AtomicBool) -> bool {
 /// presses (or mouse moves) are at least that far apart, the steps' own waits counting towards it.
 fn run(acts: &[Act], repeat: bool, gap: Option<Duration>, stop: &AtomicBool) {
     // Made here, on the run's own thread: on some systems the connection cannot move between threads.
-    let Ok(mut enigo) = Enigo::new(&Settings::default()) else { return };
+    // A mouse move is sent as the mouse itself would send one, by how far. Left as it is, enigo on Windows turns
+    // it into a jump to a place on screen, which a game that holds the pointer still takes once and then ignores.
+    let settings = Settings { windows_subject_to_mouse_speed_and_acceleration_level: true, ..Settings::default() };
+    let Ok(mut enigo) = Enigo::new(&settings) else { return };
     let mut held: Vec<Input> = Vec::new();
     let mut last: Option<Instant> = None;
     'run: loop {
@@ -787,8 +805,8 @@ fn run(acts: &[Act], repeat: bool, gap: Option<Duration>, stop: &AtomicBool) {
             if !matches!(act, Act::Wait(_)) {
                 last = Some(Instant::now());
             }
-            match *act {
-                Act::Send(input, direction) => {
+            match act {
+                &Act::Send(input, direction) => {
                     send(&mut enigo, input, direction);
                     match direction {
                         Direction::Press => held.push(input),
@@ -796,11 +814,35 @@ fn run(acts: &[Act], repeat: bool, gap: Option<Duration>, stop: &AtomicBool) {
                         Direction::Click => {}
                     }
                 }
-                Act::Wait(time) => {
+                &Act::Wait(time) => {
                     rest(Instant::now() + time, stop);
                 }
-                Act::Move(x, y) => {
+                &Act::Move(x, y) => {
                     let _ = enigo.move_mouse(x, y, Coordinate::Rel);
+                }
+                &Act::Scroll(notches) => {
+                    // A notch at a time, as a wheel turns: a game may count each turn once, however far it says it went.
+                    for _ in 0..notches.abs() {
+                        let _ = enigo.scroll(notches.signum(), Axis::Vertical);
+                    }
+                }
+                Act::Find(picture) => {
+                    // It looks again every so often, until the picture is there or the macro is stopped.
+                    let (x, y) = loop {
+                        if let Some(at) = look::screen().and_then(|screen| picture.find(&screen)) {
+                            break at;
+                        }
+                        if !rest(Instant::now() + LOOK, stop) {
+                            break 'run;
+                        }
+                    };
+                    let _ = enigo.move_mouse(x as i32, y as i32, Coordinate::Abs);
+                    // Roblox goes on taking a pointer that jumped to be where it was until it moves.
+                    let _ = enigo.move_mouse(1, 0, Coordinate::Rel);
+                    thread::sleep(SETTLE);
+                    send(&mut enigo, Input::Mouse(0), Direction::Press);
+                    thread::sleep(SETTLE);
+                    send(&mut enigo, Input::Mouse(0), Direction::Release);
                 }
             }
         }

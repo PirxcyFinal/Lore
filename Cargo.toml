@@ -6,6 +6,7 @@ description = "Macros for Roblox Rivals"
 license = "MIT"
 
 [dependencies]
+base64 = "0.23"
 device_query = "4.0.1"
 eframe = { version = "0.31", features = ["persistence"] }
 enigo = "0.6.1"

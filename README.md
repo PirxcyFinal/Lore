@@ -156,7 +156,9 @@ The list is fetched from [lore.pirxcy.dev](https://lore.pirxcy.dev) each time yo
 
 <img src="docs/maker.png" alt="The macro maker with two jump steps and a wait between them">
 
-Give it a name, then add steps: a key, a wait, or a mouse move. A key can be one of your binds (**Jump**, **Crouch**…), so it presses each player's own key once you share it. The steps run left to right, with the wait between two steps in the gap.
+Give it a name, then add steps: a key, a wait, a mouse move, a turn of the mouse wheel, or an image to click. A key can be one of your binds (**Jump**, **Crouch**…), so it presses each player's own key once you share it. The steps run left to right, with the wait between two steps in the gap.
+
+**An image to click** waits until a picture is on your screen, then clicks the middle of it: a button that comes up between rounds, say. Snip the picture off your own screen with Win+Shift+S while it shows in game, then pick the saved PNG file (Windows keeps snips in `Pictures\Screenshots`). Lore goes by its shapes, so it is still found lit up under the pointer or with sparkles over it, but it has to be the same size as when you snipped it and on your main screen. It needs lettering or a shape in it, not one flat colour, and can be 400 pixels each way at most. Set the macro to **Start and stop** with a wait after the image, and Lore keeps watching for it. Windows only, and a macro with one can be shared as a file but not published.
 
 Two more settings sit under the key that fires it. **On/off key** is a key that switches the macro on and off while you play, so you don't have to come back to Lore; the library shows it beside the macro. **Input limit** is the most keys it presses a second: it holds back a macro that's faster than the game can follow, and it paces a repeating macro that has no waits of its own.
 
@@ -241,7 +243,7 @@ A macro is a piece of JSON. Copy one, open **Your macros** and press Ctrl+V. A l
 | --- | --- |
 | `trigger` | The key that starts it. Leave it out and the player is asked for one. |
 | `mode` | `press` runs the steps once; `hold` repeats them while the key is held; `toggle` starts them repeating and stops them on the next press. |
-| `steps` | `{"tap": key}`, `{"down": key}`, `{"up": key}`, `{"wait": milliseconds}`, `{"move": [right, down]}`. |
+| `steps` | `{"tap": key}`, `{"down": key}`, `{"up": key}`, `{"wait": milliseconds}`, `{"move": [right, down]}`, `{"scroll": notches down, or below zero for up}`, `{"image": a PNG file as base64}`. |
 | `switch` | A key that switches it on and off from in game. Optional, and not the same as `trigger`. |
 | `limit` | The most presses (and mouse moves) a second, up to 200. Optional; leave it out for no limit. |
 

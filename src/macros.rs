@@ -4,6 +4,7 @@
 //! `{"name": "...", "trigger": "Mouse5", "mode": "hold", "steps": [{"tap": "E"}, {"wait": 40}]}`.
 //! Pasted text and the bundled directory both come through `parse`, so nothing unchecked reaches the engine.
 
+use crate::look;
 use crate::settings::Bind;
 use device_query::Keycode as K;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,8 @@ const MORE: &[(&str, Option<K>, i32, u16)] = &[
 
 /// The highest input limit, a press every 5 ms.
 pub const LIMIT: u64 = 200;
+/// The most notches one step can turn the mouse wheel.
+pub const SCROLL: u32 = 50;
 
 /// Left, right, middle, back, forward.
 const MOUSE: [&str; 5] = ["Mouse1", "Mouse2", "Mouse3", "Mouse4", "Mouse5"];
@@ -201,6 +204,11 @@ pub enum Step {
     Wait(u64),
     /// Move the mouse by this much, right and down.
     Move(i32, i32),
+    /// Turn the mouse wheel by this many notches, down; below zero is up.
+    Scroll(i32),
+    /// Wait until this picture is on the screen, then click it. The picture is a PNG file as base64 text, snipped
+    /// from the player's own screen. Empty until one is picked.
+    Image(String),
 }
 
 impl Step {
@@ -211,6 +219,8 @@ impl Step {
             Step::Tap(k) => format!("Tap {k}"),
             Step::Wait(ms) => format!("Wait {ms} ms"),
             Step::Move(x, y) => format!("Move the mouse {x}, {y}"),
+            Step::Scroll(n) => format!("Scroll {} {}", if *n < 0 { "up" } else { "down" }, n.abs()),
+            Step::Image(_) => "Click the image".into(),
         }
     }
 }
@@ -313,6 +323,15 @@ impl Macro {
                 Step::Wait(ms) if *ms > 60_000 => return fail("a wait can be a minute at most".into()),
                 Step::Wait(ms) => waited += ms,
                 Step::Move(..) => {}
+                Step::Scroll(n) if *n == 0 || n.unsigned_abs() > SCROLL => return fail(format!("a scroll is 1 to {SCROLL} notches up or down")),
+                Step::Scroll(_) => {}
+                Step::Image(_) if !cfg!(windows) => return fail("clicking an image works on Windows only".into()),
+                Step::Image(png) if png.is_empty() => return fail("pick the image to click".into()),
+                Step::Image(png) => {
+                    if let Err(why) = look::Picture::read(png) {
+                        return fail(why);
+                    }
+                }
             }
         }
         // Without a pause a repeating macro would flood the system with input. An input limit is one, for a
@@ -538,6 +557,12 @@ mod tests {
             let error = parse(json).unwrap_err();
             assert!(error.contains(why), "{error}");
         };
+        // The mouse wheel: a step turns it up to 50 notches either way, and not none.
+        let wheel = |n: i32| format!(r#"{{"name": "Wheel", "trigger": "F6", "steps": [{{"scroll": {n}}}]}}"#);
+        assert_eq!(parse(&wheel(-3)).unwrap()[0].steps, [Step::Scroll(-3)]);
+        assert_eq!((Step::Scroll(-3).says(), Step::Scroll(2).says()), ("Scroll up 3".into(), "Scroll down 2".into()));
+        refused(&wheel(0), "notches");
+        refused(&wheel(51), "notches");
         refused("sens 0.4", "not a macro");
         refused(r#"{"name": "x", "trigger": "E"}"#, "steps");
         refused(r#"{"name": "x", "trigger": "Hyper", "steps": [{"tap": "E"}]}"#, "not a key");

@@ -19,6 +19,7 @@ mod filetype;
 mod gui;
 mod instance;
 mod logo;
+mod look;
 mod macros;
 mod settings;
 mod tray;
