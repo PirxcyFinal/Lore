@@ -1,0 +1,29 @@
+[
+  {
+    "name": "Hyperslide: crouch",
+    "author": "Lore",
+    "verified": true,
+    "description": "Hold it to crouch-slide over and over, using your own crouch key. Half of a hyperslide.",
+    "mode": "hold",
+    "steps": [{ "tap": "@Crouch" }, { "wait": 20 }]
+  },
+  {
+    "name": "Hyperslide: double jump",
+    "author": "Lore",
+    "verified": true,
+    "description": "Jumps twice, 20 ms apart, using your own jump key. Press it once while holding Hyperslide: crouch.",
+    "mode": "press",
+    "steps": [{ "tap": "@Jump" }, { "wait": 20 }, { "tap": "@Jump" }, { "wait": 20 }]
+  },
+  {
+    "name": "Infinite Slides",
+    "author": "Lore",
+    "verified": true,
+    "description": "Hold its key and it keeps jumping and sliding for as long as you hold it, so there is nothing to time. Uses your own jump and crouch keys.",
+    "mode": "hold",
+    "steps": [
+      { "tap": "@Jump" }, { "wait": 260 }, { "down": "@Crouch" }, { "wait": 3 }, { "up": "@Crouch" }, { "wait": 320 },
+      { "tap": "@Jump" }, { "wait": 259 }, { "down": "@Crouch" }, { "wait": 4 }, { "up": "@Crouch" }, { "wait": 321 }
+    ]
+  }
+]

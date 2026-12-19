@@ -1,0 +1,2415 @@
+//! The window: the intro, the three pages, and what is kept between sessions.
+//!
+//! The library, the master switch and the pasted settings are saved through eframe's own storage (a file in the
+//! system's app-data folder). Everything that changes which macros can fire ends in `App::sync`, which hands
+//! the engine the new list. The parts the pages are drawn with live in `widgets`.
+
+use crate::api::{self, Failed, Login};
+use crate::discord::Discord;
+use crate::engine::{Capture, Engine, Event, Recording};
+use crate::instance::{self, Claim};
+use crate::logo;
+use crate::macros::{self, Input, Macro, Mode, Step};
+use crate::settings::{self, Bind};
+use crate::tray;
+use crate::widgets::*;
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Frame, Id, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+/// How long the intro stays up once the pieces have landed, and how long it takes to fade into the app.
+const INTRO: f32 = MOVE.1 + 0.8;
+const INTRO_FADE: f32 = 0.45;
+const SIDE_WIDTH: f32 = 220.0;
+/// The sidebar closed: a strip just wide enough for the mark and the page icons.
+const NARROW: f32 = 64.0;
+/// How long a notice stays, and how long a removed row takes to fade.
+const NOTICE: f64 = 5.0;
+/// The notice shown on a first launch and after each update (`not_for_sale`): the author's words from rbxcache,
+/// word for word.
+const NOT_FOR_SALE: &str = "THIS SOFTWARE MUST NOT BE SOLD.\nNEITHER ALONE NOR AS PART OF A BUNDLE.";
+const PAID_FOR_IT: &str = "IF YOU PAID FOR THIS SOFTWARE OR RECEIVED IT AS PART OF A BUNDLE FOLLOWING PAYMENT,\nYOU HAVE BEEN SCAMMED AND SHOULD DEMAND YOUR MONEY BACK IMMEDIATELY.";
+/// This build's version: the notice comes back when it changes.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Seconds the notice stays up before its Continue button comes in.
+const NOTICE_WAIT: f64 = 3.0;
+/// The one red in Lore: the notice's, as rbxcache has it.
+const WARNING: Color32 = Color32::from_rgb(255, 40, 40);
+const LEAVE: f64 = 0.16;
+/// How long Discovery shows the mark coming together before its list: until the pieces have landed and
+/// the name has been read.
+// The list is fetched meanwhile; a slower fetch keeps the loader up until it is in.
+const LOADING: f32 = MOVE.1 + 0.55;
+
+/// A picture of the window to take and then exit: `lore shot`.
+pub struct Shot {
+    pub path: std::path::PathBuf,
+    pub page: String,
+    pub seconds: f32,
+    /// Where to pretend the pointer is, so a picture can show something pointed at.
+    pub hover: Option<egui::Pos2>,
+}
+
+/// Opens the window, with `open` (a `.lore` file) added to the library, unless a window is open already: then
+/// that one is brought forward and given the file, and this returns at once.
+pub fn run(shot: Option<Shot>, open: Option<PathBuf>) -> eframe::Result {
+    // A second copy would fire every macro a second time. A copy that is only taking a picture is not one.
+    let listener = match shot.is_none().then(|| instance::claim(open.as_deref())) {
+        Some(Claim::Second) => return Ok(()),
+        Some(Claim::First(listener)) => Some(listener),
+        _ => None,
+    };
+    let icon = egui::IconData { rgba: logo::icon(256), width: 256, height: 256 };
+    let viewport =
+        egui::ViewportBuilder::default().with_title("Lore").with_inner_size([980.0, 660.0]).with_min_inner_size([780.0, 520.0]).with_icon(icon);
+    // LORE_DATA names another file to keep everything in, so a test run leaves the real library alone.
+    let persistence_path = std::env::var_os("LORE_DATA").map(Into::into);
+    eframe::run_native(
+        "Lore",
+        eframe::NativeOptions { viewport, persistence_path, ..Default::default() },
+        Box::new(|cc| Ok(Box::new(App::new(cc, shot, open, listener)))),
+    )
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    macros: Vec<Macro>,
+    on: bool,
+    settings: String,
+    /// Whether Lore shows on the player's Discord profile.
+    discord: bool,
+    /// The macro being made, kept as it is until it is done.
+    draft: Macro,
+    /// Whether the sidebar is closed down to its icons.
+    narrow: bool,
+    /// The version whose not-for-sale notice was last acknowledged; another (a first launch, or an update) shows it.
+    seen: String,
+    /// Who is logged in to Lore's API. Only they can publish.
+    login: Option<Login>,
+    /// Whether closing the window keeps Lore in the system tray, with its macros on.
+    tray: bool,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Saved {
+            macros: Vec::new(),
+            on: true,
+            settings: String::new(),
+            discord: true,
+            draft: Macro::default(),
+            narrow: false,
+            seen: String::new(),
+            login: None,
+            tray: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Page {
+    Library,
+    Maker,
+    Market,
+    Settings,
+}
+
+struct App {
+    /// Where each macro last handed to the engine is in the library.
+    sent: std::cell::RefCell<Vec<usize>>,
+    saved: Saved,
+    directory: Vec<Macro>,
+    engine: Engine,
+    discord: Discord,
+    page: Page,
+    /// When the page was opened, on egui's clock: its content comes up from then.
+    page_since: f64,
+    started: Instant,
+    intro: bool,
+    /// The macro whose trigger is waiting for a key.
+    binding: Option<Target>,
+    /// What just happened, whether it went wrong, and when.
+    notice: Option<(String, bool, f64)>,
+    /// The row fading out before it is removed, and since when.
+    leaving: Option<(usize, f64)>,
+    /// When the library last grew: its count in the sidebar lights up for a moment.
+    grew: f64,
+    /// When Discovery or the maker was last opened, which is when the loader began.
+    loading_since: Option<f64>,
+    search: String,
+    filter: Option<Mode>,
+    sort: Sort,
+    /// How many settings the pasted code holds, or why it could not be read; and the key binds in it.
+    read: Result<usize, String>,
+    binds: Vec<Bind>,
+    /// Whether the player has Easy Slide on in Rivals, when their code says.
+    easy_slide: Option<bool>,
+    /// A Discovery macro that slides, waiting for the player to say which key it slides on, and since when.
+    asking: Option<(Macro, f64)>,
+    /// The file this copy was started to open, then one message for each later start of Lore, with its file.
+    opened: mpsc::Receiver<Option<PathBuf>>,
+    shot: Option<Shot>,
+    /// Answers from Lore's API, which is called on threads of its own, and where those threads send them.
+    replies: mpsc::Receiver<Reply>,
+    reply: mpsc::Sender<Reply>,
+    /// A login waiting on the browser: setting it calls the login off.
+    logging_in: Option<Arc<AtomicBool>>,
+    /// Whether Discovery's online list is on its way.
+    fetching: bool,
+    /// Whether the settings code, once read, is out to be changed. It is kept out of sight otherwise.
+    code_open: bool,
+    /// When Remove from Discovery was first pressed: a second press within a few seconds takes the macro down.
+    removing: Option<f64>,
+    /// A macro from the library open in the maker: where it is in the library, and the copy being changed. The
+    /// maker's own unfinished macro waits untouched meanwhile.
+    editing: Option<(usize, Macro)>,
+    faces: Faces,
+    /// When Discovery's list came up out of the loader, for its tiles to come in one after another from then.
+    list_since: Option<f64>,
+    /// How many presses and releases a recording going on has caught so far.
+    recorded: Option<usize>,
+    /// When the not-for-sale notice could first be seen, for the wait before its button.
+    notice_from: Option<f64>,
+    /// How wide the sidebar is this frame, as it opens and closes: what sits over the page is centred on the rest.
+    side_width: f32,
+    /// The Discovery macro open in the overlay, and when it opened.
+    detail: Option<(Macro, f64)>,
+}
+
+/// The order Discovery's macros are in.
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    /// As the list comes: the ones that ship with Lore, then verified authors, then the newest.
+    Featured,
+    Downloads,
+    Newest,
+    Name,
+}
+
+impl Sort {
+    const ALL: [(Sort, &str); 4] =
+        [(Sort::Featured, "Featured"), (Sort::Downloads, "Most downloaded"), (Sort::Newest, "Newest"), (Sort::Name, "A to Z")];
+}
+
+/// A count in little room: 950, 1.2k, 3.4m.
+fn short(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..1_000_000 => format!("{:.1}k", n as f64 / 1e3),
+        _ => format!("{:.1}m", n as f64 / 1e6),
+    }
+}
+
+/// What came back from Lore's API.
+enum Reply {
+    Listed(Result<Vec<Macro>, Failed>),
+    LoggedIn(Result<Login, Failed>),
+    Published(Result<Macro, Failed>),
+    /// The logged-in player's name and picture now, checked when Lore starts.
+    Named(Result<Login, Failed>),
+    /// One of the player's own macros taken out of Discovery: its number there and its name.
+    Removed(u64, String, Result<(), Failed>),
+    /// A macro's number in Discovery and its count, now that it has been added here.
+    Downloaded(u64, Result<u64, Failed>),
+    /// A profile picture, from its address: round RGBA pixels `FACE` across, or None if it couldn't be had.
+    Picture(String, Option<Vec<u8>>),
+}
+
+/// How many pixels across a profile picture is fetched at: enough for the largest it is drawn, on a 2x screen.
+const FACE: u32 = 64;
+
+/// Profile pictures, each fetched once by its address and then kept for as long as Lore is open.
+struct Faces {
+    /// None while it is on its way, and for good if it couldn't be had.
+    known: HashMap<String, Option<egui::TextureHandle>>,
+    /// The mark, for the macros that ship with Lore.
+    lore: Option<egui::TextureHandle>,
+}
+
+impl Faces {
+    /// The picture for an author with the picture at `url`: Lore's mark for its own macros, and none (yet) for
+    /// one that is still on its way.
+    fn of(&mut self, ctx: &egui::Context, reply: &mpsc::Sender<Reply>, author: &str, url: &str) -> Option<egui::TextureId> {
+        if url.is_empty() {
+            if author != "Lore" {
+                return None;
+            }
+            let mark = || ctx.load_texture("lore face", image(api::round(logo::icon(FACE), FACE)), egui::TextureOptions::LINEAR);
+            return Some(self.lore.get_or_insert_with(mark).id());
+        }
+        if let Some(known) = self.known.get(url) {
+            return known.as_ref().map(egui::TextureHandle::id);
+        }
+        self.known.insert(url.into(), None);
+        let (reply, ctx, url) = (reply.clone(), ctx.clone(), url.to_owned());
+        std::thread::spawn(move || {
+            let _ = reply.send(Reply::Picture(url.clone(), api::picture(&url, FACE)));
+            ctx.request_repaint();
+        });
+        None
+    }
+
+    fn take(&mut self, ctx: &egui::Context, url: String, rgba: Option<Vec<u8>>) {
+        let texture = rgba.map(|rgba| ctx.load_texture(url.as_str(), image(rgba), egui::TextureOptions::LINEAR));
+        self.known.insert(url, texture);
+    }
+}
+
+fn image(rgba: Vec<u8>) -> egui::ColorImage {
+    egui::ColorImage::from_rgba_unmultiplied([FACE as usize; 2], &rgba)
+}
+
+/// A profile picture in a circle `size` across, or a plain circle while there is none.
+fn paint_face(ui: &Ui, center: egui::Pos2, size: f32, face: Option<egui::TextureId>) {
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    match face {
+        Some(face) => {
+            ui.painter().image(face, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        None => {
+            ui.painter().circle_filled(center, size / 2.0, Color32::from_gray(0x2e));
+        }
+    }
+}
+
+/// What a key pressed for "press a key" is for: a macro in the library, or the one being made.
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Row(usize),
+    Draft,
+    /// The on/off key of the macro in the maker.
+    Switch,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>, shot: Option<Shot>, open: Option<PathBuf>, listener: Option<TcpListener>) -> App {
+        style(&cc.egui_ctx);
+        let directory = macros::bundled();
+        let mut saved: Saved = match (&shot, cc.storage) {
+            (None, Some(storage)) => eframe::get_value(storage, eframe::APP_KEY).unwrap_or_default(),
+            // A picture shows a library with something in it, and leaves the real one alone.
+            _ => {
+                let given = |name: &str| std::env::var(name).unwrap_or_default();
+                // Every picture but the notice's own is taken as if the notice had been seen.
+                let notice = shot.as_ref().is_some_and(|s| s.page == "notice");
+                // The two halves of a hyperslide, on the side mouse buttons, as a player would have them.
+                let keys = ["Mouse5", "Mouse4"].map(String::from);
+                let mut macros: Vec<Macro> = directory.iter().zip(keys).map(|(m, trigger)| Macro { enabled: true, trigger, ..m.clone() }).collect();
+                macros.extend(macros::parse(&given("LORE_MACRO")).unwrap_or_default().into_iter().map(|m| Macro { enabled: true, ..m }));
+                let draft = directory.iter().find(|m| m.name == "Hyperslide: double jump").cloned().unwrap_or_default();
+                Saved {
+                    macros,
+                    settings: given("LORE_SETTINGS"),
+                    draft,
+                    narrow: given("LORE_NARROW") == "1",
+                    seen: if notice { String::new() } else { VERSION.into() },
+                    // A picture can be taken as if someone were logged in.
+                    login: std::env::var("LORE_ACCOUNT").ok().map(|name| Login {
+                        token: String::new(),
+                        name,
+                        avatar: std::env::var("LORE_AVATAR").unwrap_or_default(),
+                        id: "shot".into(),
+                    }),
+                    ..Default::default()
+                }
+            }
+        };
+        // The file may have been edited, or written by a version with other rules.
+        saved.macros.retain(|m| m.check().is_ok());
+        let page = match shot.as_ref().map(|s| s.page.as_str()) {
+            Some("market" | "loading" | "detail" | "slide") => Page::Market,
+            Some("settings") => Page::Settings,
+            Some("maker" | "edit") => Page::Maker,
+            _ => Page::Library,
+        };
+        // A picture of Discovery loading is taken without the intro over it.
+        let intro = shot.as_ref().is_none_or(|s| s.page != "loading");
+        // A picture of the maker changing the first macro in the library.
+        let editing = shot.as_ref().filter(|s| s.page == "edit").and_then(|_| saved.macros.first()).map(|m| (0, m.clone()));
+        let (files, opened) = mpsc::channel();
+        let (reply, replies) = mpsc::channel();
+        if open.is_some() {
+            let _ = files.send(open);
+        }
+        if let Some(listener) = listener {
+            let ctx = cc.egui_ctx.clone();
+            // Started again while in the tray, Lore comes back out of it.
+            instance::listen(listener, files, move || {
+                tray::show();
+                ctx.request_repaint();
+            });
+        }
+        // A picture of the overlay opens it on the hyperslide macro.
+        let detail = shot.as_ref().filter(|s| s.page == "detail").and_then(|_| directory.iter().find(|m| m.name == "Hyperslide: double jump"));
+        // Logged in, it is shown as the player's own, with the way to take it down.
+        let own = |m: Macro| match &saved.login {
+            Some(login) => Macro { id: Some(1), author_id: login.id.clone(), author: login.name.clone(), avatar: login.avatar.clone(), ..m },
+            None => m,
+        };
+        let detail = detail.cloned().map(|m| (own(m), 0.0));
+        // A picture of the slide question asks it about Infinite Slides.
+        let asking = shot.as_ref().filter(|s| s.page == "slide").and_then(|_| directory.iter().find(|m| m.name == "Infinite Slides"));
+        let asking = asking.cloned().map(|m| (m, 0.0));
+        let mut app = App {
+            sent: Default::default(),
+            saved,
+            directory,
+            engine: Engine::start(),
+            discord: Discord::start(),
+            page,
+            // The first page comes up as the intro fades off it.
+            page_since: if !intro {
+                0.0
+            } else if calm() {
+                1.2
+            } else {
+                INTRO as f64
+            },
+            started: Instant::now(),
+            intro,
+            loading_since: None,
+            binding: None,
+            replies,
+            reply,
+            logging_in: None,
+            fetching: false,
+            code_open: false,
+            removing: None,
+            editing,
+            faces: Faces { known: HashMap::new(), lore: None },
+            list_since: None,
+            recorded: None,
+            detail,
+            notice: None,
+            leaving: None,
+            grew: f64::MIN,
+            search: String::new(),
+            filter: None,
+            sort: Sort::Featured,
+            read: Ok(0),
+            binds: Vec::new(),
+            easy_slide: None,
+            side_width: SIDE_WIDTH,
+            notice_from: None,
+            asking,
+            opened,
+            shot,
+        };
+        app.read_settings();
+        // A library from before one key started one macro: the later of two on the same key stays on.
+        let off: Vec<String> = (0..app.saved.macros.len()).rev().filter_map(|i| one_per_key(&mut app.saved.macros, i)).collect();
+        if !off.is_empty() {
+            app.say(&cc.egui_ctx, off.join(" "), false);
+        }
+        if app.shot.is_none() {
+            let ctx = cc.egui_ctx.clone();
+            tray::start(cc, move || ctx.request_repaint());
+            if let Some(token) = app.saved.login.as_ref().map(|login| login.token.clone()) {
+                app.call(&cc.egui_ctx, move || Reply::Named(api::me(&token)));
+            }
+            if !app.ready() {
+                app.page = Page::Settings;
+            }
+            app.sync();
+        } else if app.page == Page::Market && std::env::var_os("LORE_API").is_some() {
+            // A picture of Discovery leaves the network alone, unless it was pointed at an API of its own.
+            app.fetching = true;
+            app.call(&cc.egui_ctx, || Reply::Listed(api::list()));
+        }
+        app
+    }
+
+    /// Whether Lore has the player's key binds. Until it does, nothing can be added and nothing runs.
+    fn ready(&self) -> bool {
+        !self.binds.is_empty()
+    }
+
+    /// Hands the engine the macros that are on, each with the player's own keys in place of its key binds. One
+    /// whose keys cannot be worked out is left out; its row says why.
+    fn sync(&self) {
+        self.engine.set_on(self.saved.on);
+        // Those off go too when they have an on/off key, for the engine to watch it.
+        let run = self.saved.macros.iter().enumerate().filter(|(_, m)| (m.enabled || !m.switch.is_empty()) && self.ready());
+        let (sent, run): (Vec<usize>, Vec<Macro>) = run.filter_map(|(i, m)| Some((i, m.runnable(&self.binds).ok()?))).unzip();
+        *self.sent.borrow_mut() = sent;
+        self.engine.set_macros(run);
+        self.show_status();
+    }
+
+    fn show_status(&self) {
+        let on = self.saved.macros.iter().filter(|m| m.enabled).count();
+        self.discord.show(self.saved.discord.then_some((on, self.saved.macros.len())));
+    }
+
+    /// Takes in the macros switched on or off with their on/off keys. The engine has already done it, so it is
+    /// told again only if that switched another macro off.
+    fn take_switched(&mut self, ctx: &egui::Context) {
+        let switched = self.engine.switched();
+        for &(n, on) in &switched {
+            let Some(i) = self.sent.borrow().get(n).copied() else { continue };
+            let Some(m) = self.saved.macros.get_mut(i) else { continue };
+            m.enabled = on;
+            let said = format!("{} is {}.", m.name, if on { "on" } else { "off" });
+            match on.then(|| one_per_key(&mut self.saved.macros, i)).flatten() {
+                Some(off) => {
+                    self.say(ctx, format!("{said} {off}"), false);
+                    self.sync();
+                }
+                None => self.say(ctx, said, false),
+            }
+        }
+        if !switched.is_empty() {
+            self.show_status();
+        }
+    }
+
+    fn read_settings(&mut self) {
+        let read = if self.saved.settings.trim().is_empty() { Ok((0, Vec::new(), None)) } else { settings::read(&self.saved.settings) };
+        (self.read, self.binds, self.easy_slide) = match read {
+            Ok((count, binds, easy_slide)) => (Ok(count), binds, easy_slide),
+            Err(why) => (Err(why), Vec::new(), None),
+        };
+    }
+
+    fn say(&mut self, ctx: &egui::Context, what: impl Into<String>, bad: bool) {
+        self.notice = Some((what.into(), bad, ctx.input(|i| i.time)));
+    }
+
+    /// The macro the maker is working on: one from the library being changed, or the maker's own.
+    fn draft(&mut self) -> &mut Macro {
+        match &mut self.editing {
+            Some((_, m)) => m,
+            None => &mut self.saved.draft,
+        }
+    }
+
+    /// Opens a macro from the library in the maker, to change it there.
+    fn edit(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(m) = self.saved.macros.get(i) else { return };
+        self.editing = Some((i, m.clone()));
+        if self.binding.take_if(|target| matches!(target, Target::Draft | Target::Switch)).is_some() {
+            self.engine.end_capture();
+        }
+        self.open(ctx, Page::Maker);
+    }
+
+    /// Sends a macro to Discovery under the logged-in player's name, logging them in first if need be.
+    fn publish(&mut self, ctx: &egui::Context, m: &Macro) {
+        let Some(login) = &self.saved.login else { return self.log_in(ctx) };
+        // The API can't know what ships with Lore, so a copy of one of those is caught here.
+        if let Some(own) = macros::bundled().into_iter().find(|own| own.plays_like(m)) {
+            return self.say(ctx, format!("This plays the same as \"{}\", which comes with Lore and is already in Discovery.", own.name), true);
+        }
+        let m = Macro { author: login.name.clone(), verified: false, avatar: String::new(), ..m.clone() };
+        let token = login.token.clone();
+        self.say(ctx, format!("Publishing {}...", m.name), false);
+        self.call(ctx, move || Reply::Published(api::publish(&token, &m)));
+    }
+
+    /// Runs `job` (a call to Lore's API) on a thread of its own; its answer is taken in `take_replies`.
+    fn call(&self, ctx: &egui::Context, job: impl FnOnce() -> Reply + Send + 'static) {
+        let (reply, ctx) = (self.reply.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = reply.send(job());
+            ctx.request_repaint();
+        });
+    }
+
+    /// Starts a login through the browser, or calls off one that is waiting.
+    fn log_in(&mut self, ctx: &egui::Context) {
+        if let Some(cancel) = self.logging_in.take() {
+            return cancel.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.logging_in = Some(cancel.clone());
+        self.say(ctx, "Log in with Discord in your browser, then come back here.", false);
+        self.call(ctx, move || Reply::LoggedIn(api::log_in(api::open_in_browser, &cancel)));
+    }
+
+    fn log_out(&mut self, ctx: &egui::Context) {
+        if let Some(login) = self.saved.login.take() {
+            std::thread::spawn(move || api::log_out(&login.token));
+            self.say(ctx, "Logged out.", false);
+        }
+    }
+
+    fn take_replies(&mut self, ctx: &egui::Context) {
+        for reply in self.replies.try_iter().collect::<Vec<_>>() {
+            match reply {
+                Reply::Listed(listed) => {
+                    self.fetching = false;
+                    match listed {
+                        Ok(online) => self.directory = macros::listed(online),
+                        Err(Failed::LoggedOut) => {}
+                        Err(Failed::Said(why)) => self.say(ctx, format!("Only the macros that ship with Lore are here. {why}"), true),
+                    }
+                }
+                Reply::LoggedIn(Ok(login)) => {
+                    self.logging_in = None;
+                    self.say(ctx, format!("Logged in as {}.", login.name), false);
+                    self.saved.login = Some(login);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                Reply::LoggedIn(Err(why)) => {
+                    self.logging_in = None;
+                    self.say(ctx, failed(why), true);
+                }
+                Reply::Published(Ok(m)) => {
+                    self.say(ctx, format!("Published {}. It is in Discovery for everyone now.", m.name), false);
+                }
+                Reply::Published(Err(Failed::LoggedOut)) | Reply::Named(Err(Failed::LoggedOut)) => {
+                    if self.saved.login.take().is_some() {
+                        self.say(ctx, "Your login ran out. Log in again to publish.", true);
+                    }
+                }
+                Reply::Published(Err(why)) => self.say(ctx, failed(why), true),
+                Reply::Named(Ok(now)) => {
+                    if let Some(login) = &mut self.saved.login {
+                        *login = Login { token: std::mem::take(&mut login.token), ..now };
+                    }
+                }
+                Reply::Removed(id, name, Ok(())) => {
+                    self.directory.retain(|m| m.id != Some(id));
+                    self.say(ctx, format!("Took {name} out of Discovery."), false);
+                }
+                Reply::Removed(_, _, Err(Failed::LoggedOut)) => {
+                    self.saved.login = None;
+                    self.say(ctx, "Your login ran out. Log in again to take it down.", true);
+                }
+                Reply::Removed(_, _, Err(why)) => self.say(ctx, failed(why), true),
+                Reply::Downloaded(id, Ok(count)) => {
+                    if let Some(m) = self.directory.iter_mut().find(|m| m.id == Some(id)) {
+                        m.downloads = count;
+                    }
+                }
+                // The macro was added all the same; only its count is behind.
+                Reply::Downloaded(_, Err(_)) => {}
+                Reply::Picture(url, rgba) => self.faces.take(ctx, url, rgba),
+                // Offline, say: the login is kept for when the API can be reached.
+                Reply::Named(Err(_)) => {}
+            }
+        }
+    }
+
+    fn open(&mut self, ctx: &egui::Context, page: Page) {
+        if self.page != page {
+            self.page = page;
+            self.page_since = ctx.input(|i| i.time);
+            // Every visit fetches the list afresh, and the loader plays while it does. A picture shows the macros
+            // that ship with Lore.
+            if page == Page::Market && self.shot.is_none() && !self.fetching {
+                self.fetching = true;
+                self.call(ctx, || Reply::Listed(api::list()));
+            }
+            if matches!(page, Page::Market | Page::Maker) {
+                self.loading_since = None;
+                self.list_since = None;
+            }
+            self.detail = None;
+        }
+    }
+
+    fn import(&mut self, ctx: &egui::Context, text: &str) {
+        if !self.ready() {
+            self.open(ctx, Page::Settings);
+            return self.say(ctx, "Paste your Rivals settings code first, then add the macro again.", true);
+        }
+        if text.len() > 1_000_000 {
+            return self.say(ctx, "That is too long to be a macro", true);
+        }
+        match macros::parse(text) {
+            Ok(new) => {
+                let what = if new.len() == 1 { new[0].name.clone() } else { format!("{} macros", new.len()) };
+                // Off until its steps have been looked at: pasted text can come from anywhere.
+                self.saved.macros.extend(new.into_iter().map(|m| Macro { enabled: false, ..m.unlisted() }));
+                self.grew = ctx.input(|i| i.time);
+                self.say(ctx, format!("Added {what}. Switch it on to use it."), false);
+            }
+            Err(why) => self.say(ctx, why, true),
+        }
+    }
+
+    /// Takes a settings code from the clipboard in place of the one held. One that cannot be used is refused, so
+    /// a stray paste never costs the player the code that works.
+    fn paste_code(&mut self, ctx: &egui::Context, text: String) {
+        let read = if text.len() > 200_000 { Err("That is too long to be a settings code".into()) } else { settings::read(&text) };
+        match read {
+            Err(why) => self.say(ctx, why, true),
+            Ok((_, binds, _)) if binds.is_empty() => self.say(ctx, "That code has no keyboard binds in it", true),
+            Ok(_) => {
+                let was = self.ready();
+                self.saved.settings = text;
+                self.read_settings();
+                self.sync();
+                self.say(ctx, if was { "Key binds read again." } else { "Key binds read. You can add macros now." }, false);
+            }
+        }
+    }
+
+    /// Adds the macros in a `.lore` file: one opened with Lore, or dropped on the window.
+    fn import_file(&mut self, ctx: &egui::Context, file: &Path) {
+        self.open(ctx, Page::Library);
+        if std::fs::metadata(file).is_ok_and(|about| about.len() > 1_000_000) {
+            return self.say(ctx, "That file is too big to be a macro", true);
+        }
+        match std::fs::read_to_string(file) {
+            Ok(text) => self.import(ctx, &text),
+            Err(why) => self.say(ctx, format!("Could not read {}: {why}", file.display()), true),
+        }
+    }
+
+    /// Moves a finished "press a key" into the macro it was for.
+    fn take_capture(&mut self, ctx: &egui::Context) {
+        let Some(target) = self.binding else { return };
+        match self.engine.captured() {
+            Capture::Waiting => {}
+            Capture::Idle => self.binding = None,
+            Capture::Got(input) => {
+                self.engine.end_capture();
+                self.binding = None;
+                // The new macro's keys are checked with the rest of it, when it is kept.
+                let i = match target {
+                    Target::Row(i) => i,
+                    Target::Draft => return self.draft().trigger = input.name().into(),
+                    Target::Switch => return self.draft().switch = input.name().into(),
+                };
+                let Some(m) = self.saved.macros.get_mut(i) else { return };
+                let before = std::mem::replace(&mut m.trigger, input.name().into());
+                match m.check() {
+                    // Its first key: it was asked for as it was added or switched on, so on it goes.
+                    Ok(()) if before.is_empty() => {
+                        m.enabled = true;
+                        let said = format!("{} is on, and starts with {}.", m.name, m.trigger);
+                        let off = one_per_key(&mut self.saved.macros, i);
+                        self.say(ctx, off.map_or(said.clone(), |off| format!("{said} {off}")), false);
+                        self.sync();
+                    }
+                    Ok(()) => {
+                        if let Some(off) = one_per_key(&mut self.saved.macros, i) {
+                            self.say(ctx, off, false);
+                        }
+                        self.sync();
+                    }
+                    Err(why) => {
+                        m.trigger = before;
+                        self.say(ctx, why, true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The sidebar. `open` runs from 0, closed down to its icons, to 1, open: words fade as it closes, and
+    /// nothing is laid out wider than the strip, so the panel can get that narrow.
+    fn side(&mut self, ui: &mut Ui, t: f32, open: f32) {
+        let now = ui.input(|i| i.time);
+        let (head, name) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        name.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Lore"));
+        paint_mark(ui.painter(), Rect::from_min_size(head.min, Vec2::splat(40.0)), t, 1.0, None);
+        // Painted at a fixed place, as the name changes width when it flickers.
+        let words = ui.painter().with_clip_rect(head.intersect(ui.clip_rect()));
+        paint_name(&words, head.left_center() + vec2(48.0, 0.0), Align2::LEFT_CENTER, 26.0, t - MOVE.1, INK.gamma_multiply(open));
+        // The switch sits at the end of the name when open, and under the mark when closed.
+        let wide = pos2(head.right() - 14.0, head.center().y);
+        let closed = pos2(head.left() + 20.0, head.bottom() + 26.0);
+        let spot = Rect::from_center_size(closed + (wide - closed) * open, Vec2::splat(30.0));
+        let what = if self.saved.narrow { "Open the sidebar" } else { "Close the sidebar" };
+        if icon_button_at(ui, spot, Id::new("side switch"), Icon::Panel, what).on_hover_text(what).clicked() {
+            self.saved.narrow = !self.saved.narrow;
+        }
+        ui.add_space(20.0 + 32.0 * (1.0 - open));
+
+        let pages = [
+            (Page::Library, Icon::Rows, "Your macros"),
+            (Page::Market, Icon::Grid, "Discovery"),
+            (Page::Maker, Icon::Plus, "Make a macro"),
+            (Page::Settings, Icon::Sliders, "Settings"),
+        ];
+        let (_, area) = ui.allocate_space(vec2(ui.available_width(), pages.len() as f32 * 42.0 - 4.0));
+        let slot = |i: usize| Rect::from_min_size(area.min + vec2(0.0, i as f32 * 42.0), vec2(area.width(), 38.0));
+        let chosen = pages.iter().position(|p| p.0 == self.page).unwrap_or(0);
+        // The plate behind the open page slides to it.
+        let plate = slide(ui.ctx(), Id::new("nav plate"), slot(chosen).top(), slot(chosen).top());
+        ui.painter().rect_filled(slot(0).translate(vec2(0.0, plate - area.top())), 9.0, RAISED);
+        for (i, (page, icon, label)) in pages.into_iter().enumerate() {
+            let rect = slot(i);
+            let mut response = ui.interact(rect, Id::new(("nav", i)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            if open < 0.5 {
+                // With the words gone, pointing at a page's icon says which it is.
+                response = response.on_hover_text(label);
+            }
+            response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, i == chosen, label));
+            let lit = glide(ui.ctx(), response.id.with("lit"), 0.0, f32::from(i == chosen || response.hovered() || response.has_focus()));
+            let ink = MUTED.lerp_to_gamma(INK, lit);
+            paint_icon(ui, rect.left_center() + vec2(20.0, 0.0), icon, ink, 1.0);
+            // The words, the lock and the count go as the sidebar closes, clipped to the strip so none spills out.
+            let words = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+            words.text(rect.left_center() + vec2(40.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(15.0), ink.gamma_multiply(open));
+            let end = rect.left_center() + vec2(SIDE_WIDTH - 32.0, 0.0);
+            if page != Page::Settings && !self.ready() {
+                paint_icon(ui, end - vec2(19.0, 0.0), Icon::Lock, MUTED.gamma_multiply(open), 1.0);
+            } else if page == Page::Library && !self.saved.macros.is_empty() {
+                let fresh = (1.0 - (now - self.grew) / 0.9).clamp(0.0, 1.0) as f32;
+                let count = self.saved.macros.len().to_string();
+                let ink = MUTED.lerp_to_gamma(INK, fresh).gamma_multiply(open);
+                words.text(end - vec2(13.0, 0.0), Align2::RIGHT_CENTER, count, FontId::proportional(13.0), ink);
+            }
+            if response.has_focus() {
+                ui.painter().rect_stroke(rect, 9.0, Stroke::new(1.5_f32, INK), StrokeKind::Inside);
+            }
+            if response.clicked() {
+                self.open(ui.ctx(), page);
+            }
+        }
+
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            let (title, status) = if self.engine.blocked() {
+                let why = if cfg!(target_os = "macos") {
+                    "Allow Lore under Accessibility in System Settings, then open it again."
+                } else {
+                    "Lore needs an X11 session to read the keyboard."
+                };
+                ("Macros cannot run", why)
+            } else if !self.ready() {
+                ("Macros waiting", "Paste your settings code first.")
+            } else if self.saved.on {
+                ("Macros on", if crate::engine::ONLY_IN_ROBLOX { "They fire while Roblox is in front." } else { "Ready to fire." })
+            } else {
+                ("Macros off", "Nothing will fire.")
+            };
+            // Measured first and then painted: a box that grows upward from the bottom has to know its height. The
+            // words are laid out for the open sidebar, and shrink away with it to leave the switch alone.
+            let status = ui.painter().layout(status.into(), FontId::proportional(13.0), MUTED, SIDE_WIDTH - 32.0 - 74.0);
+            let height = 38.0 + (status.size().y + 7.0) * open;
+            let (rect, panel) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+            panel.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{title}. {}", status.text())));
+            // Closed, the box goes too and leaves the switch on its own.
+            ui.painter().rect(rect, 12.0, CARD.gamma_multiply(open), Stroke::new(1.0_f32, LINE.gamma_multiply(open)), StrokeKind::Inside);
+            let words = ui.painter().with_clip_rect(rect.shrink(1.0).intersect(ui.clip_rect()));
+            words.text(rect.min + vec2(12.0, 11.0), Align2::LEFT_TOP, title, FontId::proportional(15.0), INK.gamma_multiply(open));
+            words.galley_with_override_text_color(rect.min + vec2(12.0, 32.0), status, MUTED.gamma_multiply(open));
+            let x = rect.center().x + (rect.right() - 31.0 - rect.center().x) * open;
+            let switch = Rect::from_center_size(pos2(x, rect.center().y), vec2(38.0, 22.0));
+            if toggle_at(ui, switch, Id::new("master"), &mut self.saved.on, "Macros").changed() {
+                self.sync();
+            }
+            // Who is logged in, by their Discord picture; it opens Settings, where they can log out.
+            if let Some(login) = self.saved.login.clone() {
+                ui.add_space(8.0);
+                let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::click());
+                let said = format!("Logged in as {}", login.name);
+                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                let response = if open < 0.5 { response.on_hover_text(&said) } else { response };
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &said));
+                let lit = glide(ui.ctx(), response.id.with("lit"), 0.0, f32::from(response.hovered() || response.has_focus()));
+                ui.painter().rect_filled(rect, 9.0, RAISED.gamma_multiply(lit));
+                let face = self.faces.of(ui.ctx(), &self.reply, &login.name, &login.avatar);
+                paint_face(ui, rect.left_center() + vec2(20.0, 0.0), 26.0, face);
+                let words = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                let name = FontId::proportional(14.5);
+                words.text(rect.left_center() + vec2(42.0, 0.0), Align2::LEFT_CENTER, &login.name, name, INK.gamma_multiply(open));
+                if response.has_focus() {
+                    ui.painter().rect_stroke(rect, 9.0, Stroke::new(1.5_f32, INK), StrokeKind::Inside);
+                }
+                if response.clicked() {
+                    self.open(ui.ctx(), Page::Settings);
+                }
+            }
+        });
+    }
+
+    /// What the library and Discovery show until a settings code has given Lore the player's keys.
+    fn gate(&mut self, ui: &mut Ui, title: &str) {
+        head(ui, title, "Locked until Lore has your key binds.", |_| {});
+        Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(14).inner_margin(Margin::same(22)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Your key binds come first").size(19.0));
+            let why = "A macro presses the keys you play with, so Lore reads them from your Rivals settings before it adds or runs one.";
+            ui.label(RichText::new(why).color(MUTED));
+            ui.add_space(8.0);
+            if button(ui, Some(Icon::Sliders), "Open Settings", Kind::Primary).clicked() {
+                self.open(ui.ctx(), Page::Settings);
+            }
+        });
+    }
+
+    fn library(&mut self, ui: &mut Ui) {
+        let now = ui.input(|i| i.time);
+        let about = match self.saved.macros.iter().filter(|m| m.enabled).count() {
+            _ if self.saved.macros.is_empty() => "The macros you add are kept here.".to_owned(),
+            on => format!("{on} of {} switched on. One that is on runs whenever its key is pressed.", self.saved.macros.len()),
+        };
+        let mut paste = false;
+        head(ui, "Your macros", &about, |ui| paste = button(ui, Some(Icon::Paste), "Paste a macro", Kind::Plain).clicked());
+        if self.saved.macros.is_empty() {
+            Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(14).inner_margin(Margin::same(22)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("No macros yet").size(19.0));
+                ui.label(
+                    RichText::new("Pick some from Discovery, open a .lore file someone sent you, or copy a macro and paste it here.").color(MUTED),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if button(ui, Some(Icon::Grid), "Open Discovery", Kind::Primary).clicked() {
+                        self.open(ui.ctx(), Page::Market);
+                    }
+                    paste |= button(ui, Some(Icon::Paste), "Paste a macro", Kind::Quiet).clicked();
+                });
+            });
+        }
+        if paste {
+            // The clipboard comes back as a paste event, the same as Ctrl+V.
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        if self.saved.macros.is_empty() {
+            return;
+        }
+
+        const ROW: f32 = 62.0;
+        let keys = keys(&self.saved.macros);
+        let (mut changed, mut bind, mut share, mut remove, mut on) = (false, None, None, None, None);
+        let (mut edit, mut publish) = (None, None);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let (_, area) = ui.allocate_space(vec2(ui.available_width(), ROW * keys.len() as f32));
+            // One panel holds every row, with a line between each two.
+            ui.painter().rect(area, 14.0, CARD, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+            for (i, m) in self.saved.macros.iter_mut().enumerate() {
+                let home = i as f32 * ROW;
+                if i > 0 {
+                    ui.painter().hline(area.x_range().shrink(18.0), area.top() + home, Stroke::new(1.0_f32, LINE));
+                }
+                // A row travels to its place: when one above it goes, the rest slide up.
+                let top = slide(ui.ctx(), keys[i].with("top"), home, home);
+                let rect = Rect::from_min_size(area.min + vec2(0.0, top), vec2(area.width(), ROW));
+                let gone = self.leaving.filter(|l| l.0 == i).map_or(0.0, |l| ((now - l.1) / LEAVE) as f32);
+                let shown = glide(ui.ctx(), keys[i].with("shown"), 0.0, 1.0) * (1.0 - gone).max(0.0);
+                let acted = row(ui, rect, keys[i], m, &self.binds, shown, self.binding == Some(Target::Row(i)));
+                changed |= acted.changed;
+                // Switched on with no key to start it: it stays off and asks for one, and comes on once it has it.
+                if acted.changed && m.enabled && m.trigger.is_empty() {
+                    m.enabled = false;
+                    bind = Some(i);
+                } else if acted.changed && m.enabled {
+                    on = Some(i);
+                }
+                if acted.bind {
+                    bind = Some(i);
+                }
+                if acted.share {
+                    share = Some(i);
+                }
+                if acted.edit {
+                    edit = Some(i);
+                }
+                if acted.publish {
+                    publish = Some(i);
+                }
+                if acted.remove {
+                    remove = Some(i);
+                }
+            }
+        });
+        if let Some(m) = share.and_then(|i| self.saved.macros.get(i)).cloned() {
+            self.share(ui.ctx(), &m);
+        }
+        if let Some(m) = publish.and_then(|i| self.saved.macros.get(i)).cloned() {
+            self.publish(ui.ctx(), &m);
+        }
+        if let Some(i) = edit {
+            self.edit(ui.ctx(), i);
+        }
+        if let Some(i) = bind {
+            self.binding = Some(Target::Row(i));
+            self.engine.capture();
+        }
+        if let Some(i) = remove.filter(|_| self.leaving.is_none()) {
+            // It fades first; `update` takes it out of the list once it has.
+            self.leaving = Some((i, now));
+            self.binding = None;
+            self.engine.end_capture();
+        }
+        if let Some(off) = on.and_then(|i| one_per_key(&mut self.saved.macros, i)) {
+            self.say(ui.ctx(), off, false);
+        }
+        if changed {
+            self.sync();
+        }
+    }
+
+    /// Turns a finished recording into steps at the end of the macro being made.
+    fn take_recording(&mut self, ctx: &egui::Context, events: &[Event]) {
+        self.recorded = None;
+        let start = events.first().map(|event| event.2);
+        let timed: Vec<_> = events.iter().map(|&(input, down, at)| (input, down, start.map_or_else(Default::default, |start| at - start))).collect();
+        let steps = macros::recorded(&timed, &self.binds);
+        if steps.is_empty() {
+            return self.say(ctx, "Nothing was recorded. Press Record keys, play the keys, then Stop.", true);
+        }
+        let room = 500usize.saturating_sub(self.draft().steps.len());
+        let kept = steps.len().min(room);
+        self.draft().steps.extend(steps.into_iter().take(room));
+        self.say(ctx, format!("Recorded {kept} steps."), false);
+    }
+
+    /// Saves a macro as a `.lore` file, where the player picks in the system's own save dialog. The window waits
+    /// behind it; macros go on firing.
+    fn share(&mut self, ctx: &egui::Context, m: &Macro) {
+        let name: String = m.name.chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' }).collect();
+        let dialog = rfd::FileDialog::new().set_title("Share this macro").set_file_name(format!("{name}.lore"));
+        if let Some(file) = dialog.add_filter("Lore macro", &["lore"]).save_file() {
+            match std::fs::write(&file, m.shared()) {
+                Ok(()) => self.say(ctx, format!("Saved {}. Anyone with Lore can open it.", file.display()), false),
+                Err(why) => self.say(ctx, format!("Could not save {}: {why}", file.display()), true),
+            }
+        }
+    }
+
+    /// A macro built step by step: kept in the library, saved as a file, or published by someone logged in.
+    fn maker(&mut self, ui: &mut Ui) {
+        /// A change to the steps, made once they have all been drawn.
+        enum Edit {
+            Back(usize),
+            Drop(usize),
+            Wait(usize),
+        }
+        #[derive(PartialEq)]
+        enum Made {
+            Keep,
+            Share,
+            Publish,
+        }
+        let mut fresh = false;
+        let editing = self.editing.as_ref().map(|(i, _)| self.saved.macros.get(*i).map_or(String::new(), |m| m.name.clone()));
+        match &editing {
+            Some(name) => {
+                let about = format!("Changing {name} in your macros. Save the changes, or cancel to leave it as it was.");
+                head(ui, "Edit a macro", &about, |ui| fresh = button(ui, None, "Cancel", Kind::Quiet).clicked());
+            }
+            None => {
+                let about = "Build one step by step, then keep it, send it as a file, or publish it to Discovery.";
+                head(ui, "Make a macro", about, |ui| fresh = button(ui, None, "Start again", Kind::Quiet).clicked());
+            }
+        }
+        if fresh {
+            // Cancelling an edit goes back to the maker's own macro, which was left as it was.
+            if self.editing.take().is_none() {
+                self.saved.draft = Macro::default();
+            }
+            if self.binding.take_if(|target| matches!(target, Target::Draft | Target::Switch)).is_some() {
+                self.engine.end_capture();
+            }
+        }
+        // The same loader as Discovery's, then the maker comes up out of it.
+        let now = ui.input(|i| i.time);
+        let since = *self.loading_since.get_or_insert(now);
+        let waited = if calm() { 0.0 } else { LOADING };
+        if ((now - since) as f32) < waited {
+            return loader(ui, self.started.elapsed().as_secs_f32(), (now - since) as f32, "Loading the macro maker");
+        }
+        let shown = ease_out(((now - self.page_since.max(since + waited as f64)) / 0.3) as f32);
+        ui.multiply_opacity(shown);
+        if shown < 1.0 {
+            ui.ctx().request_repaint();
+        }
+        let waiting = self.binding == Some(Target::Draft);
+        let waiting_switch = self.binding == Some(Target::Switch);
+        let draft = match &mut self.editing {
+            Some((_, m)) => m,
+            None => &mut self.saved.draft,
+        };
+        let (binds, account) = (&self.binds, self.saved.login.as_ref().map(|login| &login.name));
+        // The player's own binds first, as those are what a macro for anyone should press.
+        let own = binds.iter().filter_map(|b| b.input.map(|input| (format!("@{}", b.action), format!("Your {} key ({})", b.action, input.name()))));
+        let mut options: Vec<(String, String)> = own.collect();
+        let own = options.len();
+        options.extend(Input::every().map(|input| (input.name().to_owned(), input.name().to_owned())));
+        let (mut bind, mut made, mut record, mut stop, recorded) = (false, None, false, false, self.recorded);
+        let mut bind_switch = false;
+        let waiting_login = self.logging_in.is_some();
+        // The verdict and the ways out stay in reach under the steps, however many there are.
+        egui::TopBottomPanel::bottom("maker actions").frame(Frame::new()).show_separator_line(false).show_inside(ui, |ui| {
+            ui.add_space(12.0);
+            match draft_problem(draft, binds) {
+                Some(why) => note(ui, Icon::Warning, &why, MUTED),
+                None => note(ui, Icon::Check, "Ready. It presses your keys, and each player's own once shared.", MUTED),
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let keep = if editing.is_some() { (Icon::Check, "Save changes") } else { (Icon::Plus, "Add to my macros") };
+                if button(ui, Some(keep.0), keep.1, Kind::Primary).clicked() {
+                    made = Some(Made::Keep);
+                }
+                if button(ui, Some(Icon::Share), "Save as a file", Kind::Plain).clicked() {
+                    made = Some(Made::Share);
+                }
+                let publish = match (account, waiting_login) {
+                    (Some(_), _) => (Icon::Grid, "Publish"),
+                    (None, false) => (Icon::Lock, "Log in to publish"),
+                    (None, true) => (Icon::Close, "Cancel login"),
+                };
+                if button(ui, Some(publish.0), publish.1, Kind::Plain).clicked() {
+                    made = Some(Made::Publish);
+                }
+            });
+            ui.add_space(4.0);
+            let who = match account {
+                Some(name) => format!("Publishing as {name}. A published macro shows in Discovery for everyone."),
+                None => "Only players logged in with Discord can publish to Discovery.".into(),
+            };
+            ui.label(RichText::new(who).small().color(MUTED));
+        });
+        // It opens at the top: as the page comes up out of the loader, egui would otherwise keep it scrolled.
+        let page = egui::ScrollArea::vertical().auto_shrink(false);
+        let page = if shown < 1.0 { page.vertical_scroll_offset(0.0) } else { page };
+        page.show(ui, |ui| {
+            card(ui, |ui| {
+                // Side by side, so the steps below are in view without scrolling.
+                ui.columns(2, |halves| {
+                    let label = halves[0].label(RichText::new("Name").color(MUTED));
+                    let name = egui::TextEdit::singleline(&mut draft.name).hint_text("What to call it").margin(Margin::symmetric(10, 7));
+                    halves[0].add(name.char_limit(60).desired_width(f32::INFINITY)).labelled_by(label.id);
+                    let label = halves[1].label(RichText::new("Description").color(MUTED));
+                    let description =
+                        egui::TextEdit::singleline(&mut draft.description).hint_text("What it does, in a line").margin(Margin::symmetric(10, 7));
+                    halves[1].add(description.char_limit(200).desired_width(f32::INFINITY)).labelled_by(label.id);
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Fires on").color(MUTED));
+                    let label = if waiting {
+                        "Press a key"
+                    } else if draft.trigger.is_empty() {
+                        "Pick a key"
+                    } else {
+                        draft.trigger.as_str()
+                    };
+                    let (cap, _) = ui.allocate_exact_size(vec2(key_width(ui, label), 26.0), Sense::hover());
+                    bind = key_button_at(ui, cap, Id::new("draft key"), label, waiting).clicked();
+                    ui.add_space(16.0);
+                    for (mode, label) in [(Mode::Press, "Once per press"), (Mode::Hold, "While held"), (Mode::Toggle, "Start and stop")] {
+                        if chip(ui, Some(mode_icon(mode)), label, draft.mode == mode).clicked() {
+                            draft.mode = mode;
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let about = ui.label(RichText::new("On/off key").color(MUTED));
+                    about.on_hover_text("A key that switches this macro on and off while you play, so you need not come back to Lore");
+                    let label = if waiting_switch {
+                        "Press a key"
+                    } else if draft.switch.is_empty() {
+                        "None"
+                    } else {
+                        draft.switch.as_str()
+                    };
+                    let (cap, _) = ui.allocate_exact_size(vec2(key_width(ui, label), 26.0), Sense::hover());
+                    bind_switch =
+                        key_button_at(ui, cap, Id::new("draft switch"), label, waiting_switch).on_hover_text("Pick the on/off key").clicked();
+                    if !draft.switch.is_empty() {
+                        let clear = Rect::from_center_size(pos2(cap.right() + 18.0, cap.center().y), vec2(26.0, 26.0));
+                        ui.allocate_rect(Rect::from_min_max(cap.right_top(), clear.right_bottom()), Sense::hover());
+                        if icon_button_at(ui, clear, Id::new("clear switch"), Icon::Close, "Clear the on/off key").clicked() {
+                            draft.switch.clear();
+                        }
+                    }
+                    ui.add_space(16.0);
+                    let about = ui.label(RichText::new("Input limit").color(MUTED));
+                    let about = about.on_hover_text(
+                        "The most keys it presses a second. It holds back a macro that is faster than the game can follow, \
+                         and paces one that repeats with no waits of its own.",
+                    );
+                    let limit = egui::DragValue::new(&mut draft.limit)
+                        .range(0..=macros::LIMIT)
+                        .speed(0.5)
+                        .custom_formatter(|n, _| if n == 0.0 { "None".into() } else { format!("{n} a second") })
+                        .custom_parser(|text| {
+                            if text.trim().eq_ignore_ascii_case("none") { Some(0.0) } else { text.split_whitespace().next()?.parse().ok() }
+                        });
+                    ui.add(limit).labelled_by(about.id);
+                });
+            });
+            ui.add_space(12.0);
+            card(ui, |ui| {
+                ui.label(RichText::new("Steps").size(17.0));
+                let about = "They run left to right, and the wait between two steps sits in the gap. A key can be one of your binds, \
+                             so it presses whatever key each player has on it.";
+                ui.label(RichText::new(about).color(MUTED));
+                ui.add_space(8.0);
+                let waits: Vec<bool> = draft.steps.iter().map(|step| matches!(step, Step::Wait(_))).collect();
+                let mut edit = None;
+                egui::ScrollArea::horizontal().id_salt("steps").show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (i, step) in draft.steps.iter_mut().enumerate() {
+                            // Two steps with nothing between them meet at a gap that can take a wait.
+                            if i > 0 && !waits[i] && !waits[i - 1] {
+                                let (gap, _) = ui.allocate_exact_size(vec2(36.0, NODE), Sense::hover());
+                                dotted(ui, gap.shrink2(vec2(3.0, 0.0)));
+                                let plus = Rect::from_center_size(gap.center(), Vec2::splat(22.0));
+                                let named = format!("Add a wait before step {}", i + 1);
+                                if icon_button_at(ui, plus, Id::new(("wait before", i)), Icon::Plus, &named)
+                                    .on_hover_text("Add a wait here")
+                                    .clicked()
+                                {
+                                    edit = Some(Edit::Wait(i));
+                                }
+                            }
+                            let node = if waits[i] { vec2(112.0, NODE) } else { vec2(176.0, NODE) };
+                            let (rect, all) = ui.allocate_exact_size(node, Sense::hover());
+                            let lit = glide(ui.ctx(), Id::new(("node", i)), 0.0, f32::from(all.hovered()));
+                            let mut inside = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("node", i)).layout(Layout::top_down(Align::Min)));
+                            // A wait's buttons sit under its length; a step's in its top corner, out of the way of its key.
+                            let corner =
+                                if waits[i] { pos2(rect.center().x + 13.0, rect.bottom() - 15.0) } else { rect.right_top() + vec2(-19.0, 19.0) };
+                            if let Step::Wait(ms) = step {
+                                // A wait is the gap itself: its length sits on the line from one step to the next.
+                                all.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("Step {}: Wait {ms} ms", i + 1)));
+                                dotted(&inside, rect.shrink2(vec2(3.0, 0.0)));
+                                let field = Rect::from_center_size(rect.center(), vec2(76.0, 24.0));
+                                inside.put(field, egui::DragValue::new(ms).range(0..=60_000).suffix(" ms"));
+                            } else {
+                                let edge = LINE.lerp_to_gamma(MUTED, 0.6 * lit);
+                                inside.painter().rect(rect, 12.0, WELL.lerp_to_gamma(CARD, lit), Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+                                // Its place in the run, and what it does, small along the top.
+                                let number = (i + 1).to_string();
+                                inside.painter().text(
+                                    rect.left_top() + vec2(12.0, 19.0),
+                                    Align2::LEFT_CENTER,
+                                    number,
+                                    FontId::proportional(12.0),
+                                    MUTED,
+                                );
+                                let mut kind = kind_of(step);
+                                let named = format!("Step {}: {}", i + 1, KINDS[kind]);
+                                let head = Rect::from_min_size(rect.left_top() + vec2(28.0, 8.0), vec2(rect.width() - 90.0, 22.0));
+                                let mut top = inside.new_child(UiBuilder::new().max_rect(head).layout(Layout::top_down(Align::Min)));
+                                let pick =
+                                    egui::ComboBox::from_id_salt(("kind", i)).width(head.width()).selected_text(RichText::new(KINDS[kind]).small());
+                                let pick = pick.show_ui(&mut top, |ui| {
+                                    for (n, name) in KINDS.iter().enumerate() {
+                                        ui.selectable_value(&mut kind, n, *name);
+                                    }
+                                });
+                                pick.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &named));
+                                if kind != kind_of(step) {
+                                    *step = with_kind(step, kind);
+                                }
+                                let body = Rect::from_min_max(rect.left_top() + vec2(10.0, 36.0), rect.right_bottom() - vec2(10.0, 10.0));
+                                match step {
+                                    Step::Tap(k) | Step::Down(k) | Step::Up(k) => {
+                                        // The key as a key: a bind shows the action, with the key it is on for this player under it.
+                                        let bind = k.strip_prefix('@').map(|action| settings::find(binds, action));
+                                        let (cap, under) = match bind {
+                                            Some(Some(Bind { action, input: Some(input), .. })) => {
+                                                (action.as_str(), format!("Your key: {}", input.name()))
+                                            }
+                                            Some(_) => (k.trim_start_matches('@'), "Not in your settings".to_owned()),
+                                            None => (k.as_str(), "Same key for everyone".to_owned()),
+                                        };
+                                        let shown = options.iter().find(|o| o.0 == *k).map_or(k.trim_start_matches('@'), |o| o.1.as_str());
+                                        let named = format!("Step {} key: {shown}", i + 1);
+                                        let width = (key_width(&inside, cap) + 12.0).clamp(84.0, body.width());
+                                        let place = Rect::from_center_size(body.center() - vec2(0.0, 9.0), vec2(width, 32.0));
+                                        let cap = key_button_at(&inside, place, Id::new(("key", i)), cap, false).on_hover_text("Pick the key");
+                                        cap.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &named));
+                                        let painter = inside.painter();
+                                        painter.text(
+                                            pos2(body.center().x, place.bottom() + 13.0),
+                                            Align2::CENTER_CENTER,
+                                            under,
+                                            FontId::proportional(11.5),
+                                            MUTED,
+                                        );
+                                        // The list of keys opens under the cap: the player's binds first, then every key.
+                                        let list = Id::new(("key list", i));
+                                        if cap.clicked() {
+                                            inside.memory_mut(|memory| memory.toggle_popup(list));
+                                        }
+                                        let close = egui::PopupCloseBehavior::CloseOnClickOutside;
+                                        egui::popup_below_widget(&inside, list, &cap, close, |ui| {
+                                            ui.set_min_width(230.0);
+                                            egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                                                for (n, (value, label)) in options.iter().enumerate() {
+                                                    if n == 0 && own > 0 {
+                                                        ui.label(RichText::new("Your binds").small().color(MUTED));
+                                                    }
+                                                    if n == own {
+                                                        ui.label(RichText::new("Every key").small().color(MUTED));
+                                                    }
+                                                    if ui.selectable_label(k == value, label).clicked() {
+                                                        *k = value.clone();
+                                                        ui.memory_mut(|memory| memory.close_popup());
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    }
+                                    Step::Move(x, y) => {
+                                        let fields = Rect::from_center_size(body.center() - vec2(0.0, 9.0), vec2(body.width(), 24.0));
+                                        inside.scope_builder(UiBuilder::new().max_rect(fields).layout(Layout::left_to_right(Align::Center)), |ui| {
+                                            ui.add(egui::DragValue::new(x).range(-2000..=2000).prefix("right "));
+                                            ui.add(egui::DragValue::new(y).range(-2000..=2000).prefix("down "));
+                                        });
+                                        let under = pos2(body.center().x, fields.bottom() + 13.0);
+                                        inside.painter().text(under, Align2::CENTER_CENTER, "Moves the mouse", FontId::proportional(11.5), MUTED);
+                                    }
+                                    Step::Wait(_) => {}
+                                }
+                            }
+                            // Every step can go, and every one but the first can move back a place.
+                            let drop = Rect::from_center_size(corner, Vec2::splat(22.0));
+                            if icon_button_at(&inside, drop, Id::new(("drop step", i)), Icon::Close, &format!("Remove step {}", i + 1)).clicked() {
+                                edit = Some(Edit::Drop(i));
+                            }
+                            let left = drop.translate(vec2(-26.0, 0.0));
+                            if i > 0
+                                && icon_button_at(&inside, left, Id::new(("back step", i)), Icon::Left, &format!("Move step {} left", i + 1))
+                                    .clicked()
+                            {
+                                edit = Some(Edit::Back(i));
+                            }
+                        }
+                    });
+                });
+                match edit {
+                    Some(Edit::Back(i)) => draft.steps.swap(i - 1, i),
+                    Some(Edit::Drop(i)) => drop(draft.steps.remove(i)),
+                    Some(Edit::Wait(i)) => draft.steps.insert(i, Step::Wait(20)),
+                    None => {}
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if button(ui, Some(Icon::Plus), "Add a key", Kind::Plain).clicked() {
+                        draft.steps.push(Step::Tap("Space".into()));
+                    }
+                    if button(ui, Some(Icon::Plus), "Add a wait", Kind::Plain).clicked() {
+                        draft.steps.push(Step::Wait(20));
+                    }
+                    if button(ui, Some(Icon::Plus), "Add a mouse move", Kind::Quiet).clicked() {
+                        draft.steps.push(Step::Move(0, 0));
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if recorded.is_some() {
+                            stop = button(ui, Some(Icon::Record), "Stop recording", Kind::Primary).clicked();
+                        } else {
+                            record = button(ui, Some(Icon::Record), "Record keys", Kind::Plain)
+                                .on_hover_text("Play the keys, in Rivals or here, and they become steps with their timing")
+                                .clicked();
+                        }
+                    });
+                });
+                if let Some(count) = recorded {
+                    // A dot that breathes while it listens.
+                    let breath = if calm() { 1.0 } else { 0.55 + 0.45 * (ui.input(|i| i.time) * 4.0).sin() as f32 };
+                    let what = format!(
+                        "Recording, {count} presses and releases so far. Play it in Rivals or here, then press Stop or Esc. Clicks of the left \
+                         and right mouse buttons are left out."
+                    );
+                    ui.horizontal(|ui| {
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        paint_icon(ui, dot.center(), Icon::Record, INK.gamma_multiply(breath), 1.0);
+                        ui.label(RichText::new(what).color(MUTED));
+                    });
+                    ui.ctx().request_repaint();
+                }
+                if !draft.steps.is_empty() {
+                    // The steps as they will play, for as long as the pointer is on them.
+                    ui.add_space(10.0);
+                    let (rect, strip) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                    strip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Preview"));
+                    ui.painter().rect_filled(rect, 10.0, WELL);
+                    let again = draft.mode != Mode::Press;
+                    paint_steps(ui, rect.shrink2(vec2(12.0, 8.0)), &draft.steps, hover_time(ui, strip.id, strip.hovered()), 1.0, again);
+                }
+            });
+        });
+
+        if bind {
+            self.binding = Some(Target::Draft);
+            self.engine.capture();
+        }
+        if bind_switch {
+            self.binding = Some(Target::Switch);
+            self.engine.capture();
+        }
+        if record {
+            self.engine.record();
+            self.recorded = Some(0);
+        }
+        if stop && let Recording::Done(events) = self.engine.recording(true) {
+            self.take_recording(ui.ctx(), &events);
+        }
+        let Some(made) = made else { return };
+        let ctx = ui.ctx();
+        if made == Made::Publish && self.saved.login.is_none() {
+            return self.log_in(ctx);
+        }
+        let draft = self.draft().clone();
+        if let Some(why) = draft_problem(&draft, &self.binds) {
+            return self.say(ctx, why, true);
+        }
+        if made == Made::Keep
+            && let Some((i, _)) = self.editing.take()
+            && i < self.saved.macros.len()
+        {
+            self.saved.macros[i] = draft;
+            let said = format!("Saved the changes to {}.", self.saved.macros[i].name);
+            let off = one_per_key(&mut self.saved.macros, i);
+            self.say(ctx, off.map_or(said.clone(), |off| format!("{said} {off}")), false);
+            self.sync();
+            return self.open(ctx, Page::Library);
+        }
+        let author = self.saved.login.as_ref().map(|login| login.name.clone()).unwrap_or_default();
+        let m = Macro { author, enabled: true, verified: false, avatar: String::new(), ..draft };
+        match made {
+            Made::Keep => {
+                let said = format!("Added {}. It is on, and fires on {}.", m.name, m.trigger);
+                self.saved.macros.push(m);
+                let last = self.saved.macros.len() - 1;
+                let off = one_per_key(&mut self.saved.macros, last);
+                self.say(ctx, off.map_or(said.clone(), |off| format!("{said} {off}")), false);
+                self.grew = ui.input(|i| i.time);
+                self.sync();
+            }
+            Made::Share => self.share(ctx, &m),
+            Made::Publish => self.publish(ctx, &m),
+        }
+    }
+
+    fn market(&mut self, ui: &mut Ui) {
+        let now = ui.input(|i| i.time);
+        head(ui, "Discovery", "Ready-made macros: a few that ship with Lore, and the ones players publish.", |ui| {
+            let field = egui::TextEdit::singleline(&mut self.search).hint_text("Search macros").desired_width(200.0);
+            let field = ui.add(field.margin(Margin { left: 34, right: 10, top: 8, bottom: 8 }));
+            // The field's own rectangle is where its text goes; the icon sits in the margin to its left.
+            paint_icon(ui, field.rect.left_center() - vec2(17.0, 0.0), Icon::Search, MUTED, 1.0);
+            let chosen = Sort::ALL.iter().find(|(sort, _)| *sort == self.sort).map_or("", |(_, name)| name);
+            // As tall as the search field beside it.
+            ui.spacing_mut().button_padding = vec2(12.0, 8.0);
+            ui.spacing_mut().interact_size.y = 34.0;
+            let pick = egui::ComboBox::from_id_salt("sort").width(150.0).selected_text(chosen).show_ui(ui, |ui| {
+                for (sort, name) in Sort::ALL {
+                    ui.selectable_value(&mut self.sort, sort, name);
+                }
+            });
+            pick.response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, format!("Sort by: {chosen}")));
+        });
+        let since = *self.loading_since.get_or_insert(now);
+        let waited = if calm() { 0.0 } else { LOADING };
+        if ((now - since) as f32) < waited || self.fetching {
+            ui.ctx().request_repaint();
+            return loader(ui, self.started.elapsed().as_secs_f32(), (now - since) as f32, "Loading Discovery");
+        }
+        // The list comes up when the page opens, or when the loader lets go of it.
+        let ready = *self.list_since.get_or_insert(now.max(self.page_since));
+        ui.horizontal(|ui| {
+            for (filter, label) in
+                [(None, "All"), (Some(Mode::Press), "Once per press"), (Some(Mode::Hold), "While held"), (Some(Mode::Toggle), "Start and stop")]
+            {
+                let count = self.directory.iter().filter(|m| filter.is_none_or(|mode| m.mode == mode)).count();
+                if chip(ui, filter.map(mode_icon), &format!("{label}  {count}"), self.filter == filter).clicked() {
+                    self.filter = filter;
+                }
+            }
+        });
+        ui.add_space(8.0);
+
+        let wanted = self.search.trim().to_lowercase();
+        let fits = |m: &&Macro| {
+            let said = [&m.name, &m.author, &m.description].iter().any(|text| text.to_lowercase().contains(&wanted));
+            self.filter.is_none_or(|mode| m.mode == mode) && said
+        };
+        let mut found: Vec<&Macro> = self.directory.iter().filter(fits).collect();
+        // Each keeps the list's own order among equals; the macros that ship with Lore have no count or date.
+        match self.sort {
+            Sort::Featured => {}
+            Sort::Downloads => found.sort_by_key(|m| std::cmp::Reverse(m.downloads)),
+            Sort::Newest => found.sort_by_key(|m| std::cmp::Reverse(m.updated)),
+            Sort::Name => found.sort_by_key(|m| m.name.to_lowercase()),
+        }
+        if found.is_empty() {
+            ui.add_space(28.0);
+            let mut clear = false;
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Nothing matches").size(19.0));
+                ui.label(RichText::new("No macro here fits that search and filter.").color(MUTED));
+                ui.add_space(6.0);
+                clear = button(ui, None, "Show them all", Kind::Plain).clicked();
+            });
+            if clear {
+                self.search.clear();
+                self.filter = None;
+            }
+            return;
+        }
+
+        const GAP: f32 = 14.0;
+        let (mut add, mut open) = (None, None);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let width = ui.available_width();
+            let columns = ((width + GAP) / (280.0 + GAP)).floor().max(1.0) as usize;
+            let tile_size = vec2((width - GAP * (columns - 1) as f32) / columns as f32, 76.0);
+            let (_, area) = ui.allocate_space(vec2(width, found.len().div_ceil(columns) as f32 * (tile_size.y + GAP) - GAP));
+            for (n, m) in found.iter().enumerate() {
+                let key = Id::new(("tile", &m.name, &m.author));
+                // A tile travels to its place: when the search or the window changes, the grid rearranges itself.
+                let home = vec2((n % columns) as f32 * (tile_size.x + GAP), (n / columns) as f32 * (tile_size.y + GAP));
+                let at = vec2(slide(ui.ctx(), key.with("x"), home.x, home.x), slide(ui.ctx(), key.with("y"), home.y, home.y));
+                // When the page opens the tiles come up one after another.
+                let arrived = ease_out(((now - ready) as f32 - 0.045 * n.min(8) as f32) / 0.3);
+                let rise = if calm() { 0.0 } else { 12.0 * (1.0 - arrived) };
+                let added = self.saved.macros.iter().any(|mine| mine.name == m.name && mine.author == m.author);
+                let face = self.faces.of(ui.ctx(), &self.reply, &m.author, &m.avatar);
+                let (added_now, opened) = tile(ui, Rect::from_min_size(area.min + at + vec2(0.0, rise), tile_size), key, m, added, arrived, face);
+                if added_now {
+                    add = Some((*m).clone());
+                }
+                if opened {
+                    open = Some((*m).clone());
+                }
+            }
+        });
+        if let Some(m) = open {
+            self.detail = Some((m, now));
+        }
+        if let Some((m, since)) = self.detail.clone()
+            && self.overlay(ui.ctx(), &m, since)
+        {
+            add = Some(m);
+        }
+        if let Some(m) = add {
+            match (m.sliding_on("Slide"), self.easy_slide) {
+                // Without Easy Slide, crouching does not slide: only the slide key will do.
+                (Some(slid), Some(false)) => self.add(ui.ctx(), slid, now),
+                // With it, either key slides, so the player picks. A code that does not say is asked too.
+                (Some(_), _) => self.asking = Some((m, now)),
+                (None, _) => self.add(ui.ctx(), m, now),
+            }
+        }
+        if let Some((m, since)) = self.asking.clone()
+            && let Some(picked) = self.slide_question(ui.ctx(), &m, since)
+        {
+            self.asking = None;
+            if let Some(action) = picked {
+                self.add(ui.ctx(), m.sliding_on(action).unwrap_or(m), now);
+            }
+        }
+    }
+
+    /// Puts a Discovery macro in the library. It comes without a key to start it: the player is asked for one
+    /// straight away, and it stays off until they press it. Escape leaves it in the library to pick one later.
+    fn add(&mut self, ctx: &egui::Context, m: Macro, now: f64) {
+        if let Some(id) = m.id {
+            self.call(ctx, move || Reply::Downloaded(id, api::downloaded(id)));
+        }
+        // Its author's picture stays with it; what Discovery counts and lists does not.
+        let avatar = m.avatar.clone();
+        self.saved.macros.push(Macro { enabled: false, trigger: String::new(), avatar, ..m.unlisted() });
+        self.grew = now;
+        self.binding = Some(Target::Row(self.saved.macros.len() - 1));
+        self.engine.capture();
+        self.sync();
+    }
+
+    /// Asks which key a macro that slides should slide on, as Easy Slide lets the crouch key slide too. Returns
+    /// None while it is still asking, then the bind picked, or None inside when the player backs out.
+    fn slide_question(&mut self, ctx: &egui::Context, m: &Macro, since: f64) -> Option<Option<&'static str>> {
+        let now = ctx.input(|i| i.time);
+        let shown = if calm() { 1.0 } else { ease_out(((now - since) / 0.22) as f32) };
+        let id = Id::new("slide question");
+        let area = egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, vec2(self.side_width / 2.0, 14.0 * (1.0 - shown)));
+        let frame = Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(16).inner_margin(Margin::same(24));
+        let backdrop = Color32::from_black_alpha((170.0 * shown) as u8);
+        let mut picked = None;
+        let response = egui::Modal::new(id).area(area).frame(frame).backdrop_color(backdrop).show(ctx, |ui| {
+            ui.multiply_opacity(shown);
+            ui.set_width(460.0);
+            if shown < 1.0 {
+                ui.ctx().request_repaint();
+            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Which key should {} slide on?", m.name)).size(20.0).color(INK));
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let (spot, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                    if icon_button_at(ui, spot, Id::new("close slide question"), Icon::Close, "Close").clicked() {
+                        picked = Some(None);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let why = match self.easy_slide {
+                Some(true) => "Easy Slide is on in your Rivals settings, so your crouch key slides as well as your slide key.",
+                _ => "Your settings code does not say whether Easy Slide is on. With it on, your crouch key slides too; with it off, only your slide key does.",
+            };
+            ui.label(RichText::new(why).color(MUTED));
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                for (n, action) in ["Crouch", "Slide"].into_iter().enumerate() {
+                    let bind = settings::find(&self.binds, action);
+                    let key = match bind {
+                        Some(Bind { input: Some(input), .. }) => input.name().to_owned(),
+                        Some(bind) if bind.key != "nil" => format!("{}, which Lore cannot press yet", bind.key),
+                        _ => "not set".to_owned(),
+                    };
+                    let kind = if n == 0 { Kind::Primary } else { Kind::Plain };
+                    if button(ui, None, &format!("{action} key: {key}"), kind).clicked() {
+                        picked = Some(Some(action));
+                    }
+                }
+            });
+        });
+        if response.should_close() && picked.is_none() {
+            picked = Some(None);
+        }
+        picked
+    }
+
+    /// One Discovery macro, larger, over the page: all there is to know about it, with its steps playing over
+    /// and over. Returns whether it is to be added; a click outside it, Escape or Close puts it away.
+    fn overlay(&mut self, ctx: &egui::Context, m: &Macro, since: f64) -> bool {
+        let now = ctx.input(|i| i.time);
+        let shown = if calm() { 1.0 } else { ease_out(((now - since) / 0.22) as f32) };
+        let added = self.saved.macros.iter().any(|mine| mine.name == m.name && mine.author == m.author);
+        let face = self.faces.of(ctx, &self.reply, &m.author, &m.avatar);
+        // The player's own, by their Discord ID: names aren't unique.
+        let own = m.id.is_some() && self.saved.login.as_ref().is_some_and(|login| !login.id.is_empty() && login.id == m.author_id);
+        let mut remove = false;
+        let id = Id::new("detail");
+        // It rises into place as it fades in.
+        let area = egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, vec2(self.side_width / 2.0, 14.0 * (1.0 - shown)));
+        let frame = Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(16).inner_margin(Margin::same(24));
+        let backdrop = Color32::from_black_alpha((170.0 * shown) as u8);
+        let (mut add, mut close) = (false, false);
+        let real = m.resolved(&self.binds);
+        let response = egui::Modal::new(id).area(area).frame(frame).backdrop_color(backdrop).show(ctx, |ui| {
+            ui.multiply_opacity(shown);
+            ui.set_width(540.0);
+            ui.horizontal(|ui| {
+                let (badge, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                ui.painter().rect_filled(badge, 12.0, RAISED);
+                paint_icon(ui, badge.center(), mode_icon(m.mode), INK, 1.0);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&m.name).size(22.0).color(INK));
+                    ui.horizontal(|ui| {
+                        let (spot, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                        paint_face(ui, spot.center(), 20.0, face);
+                        ui.label(RichText::new(&m.author).color(MUTED));
+                        if m.verified {
+                            let (tick, about) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            paint_tick(ui, tick.center());
+                            about.on_hover_text("A verified author");
+                        }
+                    });
+                });
+                ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                    let (spot, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                    close = icon_button_at(ui, spot, Id::new("close detail"), Icon::Close, "Close").clicked();
+                });
+            });
+            ui.add_space(12.0);
+            if !m.description.is_empty() {
+                ui.label(RichText::new(&m.description).color(MUTED));
+                ui.add_space(14.0);
+            }
+            // The steps, over and over, with the player's keys in where they are known.
+            let steps = real.as_ref().map_or_else(|_| m.steps.clone(), |real| real.steps.clone());
+            let (well, strip) = ui.allocate_exact_size(vec2(ui.available_width(), 68.0), Sense::hover());
+            let said: Vec<String> = steps.iter().map(Step::says).collect();
+            strip.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("Sequence: {}", said.join(", "))));
+            ui.painter().rect_filled(well, 12.0, WELL);
+            paint_steps(ui, well.shrink2(vec2(18.0, 16.0)), &steps, (!calm()).then_some((now - since) as f32), 1.0, m.mode != Mode::Press);
+            ui.ctx().request_repaint();
+            ui.add_space(16.0);
+            egui::Grid::new("detail facts").num_columns(2).spacing([22.0, 10.0]).show(ui, |ui| {
+                fact(ui, "Starts with");
+                if m.trigger.is_empty() {
+                    ui.label("The key you choose when you add it");
+                } else {
+                    let (cap, _) = ui.allocate_exact_size(vec2(key_width(ui, &m.trigger), 26.0), Sense::hover());
+                    key_at(ui, cap, &m.trigger);
+                }
+                ui.end_row();
+                fact(ui, "Runs");
+                ui.label(m.mode.says());
+                ui.end_row();
+                let waited: u64 = m.steps.iter().map(|step| if let Step::Wait(ms) = step { *ms } else { 0 }).sum();
+                fact(ui, "Steps");
+                ui.label(format!("{} steps, with {waited} ms of waiting each run", m.steps.len()));
+                ui.end_row();
+                if m.id.is_some() {
+                    fact(ui, "Downloads");
+                    ui.label(m.downloads.to_string());
+                    ui.end_row();
+                }
+                // Each key bind it uses, and the key it is on for this player.
+                let mut actions: Vec<&str> = Vec::new();
+                for step in &m.steps {
+                    if let Step::Tap(k) | Step::Down(k) | Step::Up(k) = step
+                        && let Some(action) = k.strip_prefix('@')
+                        && !actions.contains(&action)
+                    {
+                        actions.push(action);
+                    }
+                }
+                for (n, action) in actions.iter().enumerate() {
+                    fact(ui, if n == 0 { "Your keys" } else { "" });
+                    let key = settings::find(&self.binds, action).and_then(|b| b.input);
+                    ui.label(key.map_or_else(|| format!("{action}: not in your settings"), |input| format!("{action}: {}", input.name())));
+                    ui.end_row();
+                }
+            });
+            if let Err(why) = &real {
+                ui.add_space(10.0);
+                note(ui, Icon::Warning, &format!("Cannot run yet. {}.", why.strip_prefix(&format!("{}: ", m.name)).unwrap_or(why)), INK);
+            }
+            ui.add_space(18.0);
+            ui.horizontal(|ui| {
+                if added {
+                    note(ui, Icon::Check, "In your macros", MUTED);
+                } else {
+                    add = button(ui, Some(Icon::Plus), "Add to my macros", Kind::Primary).clicked();
+                }
+                // Its author can take it down. The first press asks, a second one within a few seconds does it.
+                if own {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let asked = self.removing.is_some_and(|at| now - at < 4.0);
+                        let label = if asked { "Press again to take it down" } else { "Remove from Discovery" };
+                        if button(ui, Some(Icon::Close), label, Kind::Plain).clicked() {
+                            remove = asked;
+                            self.removing = (!asked).then_some(now);
+                        }
+                        if asked {
+                            ui.ctx().request_repaint();
+                        }
+                    });
+                }
+            });
+        });
+        if remove && let (Some(id), Some(login)) = (m.id, &self.saved.login) {
+            let (token, name) = (login.token.clone(), m.name.clone());
+            self.say(ctx, format!("Taking {name} out of Discovery..."), false);
+            self.call(ctx, move || {
+                let removed = api::remove(&token, id);
+                Reply::Removed(id, name, removed)
+            });
+        }
+        if close || add || remove || response.should_close() {
+            self.detail = None;
+            self.removing = None;
+        }
+        add
+    }
+
+    fn settings(&mut self, ui: &mut Ui) {
+        let about = "Paste the settings code you copy out of Rivals. Lore reads your key binds from it, so a macro presses your keys.";
+        // A strip along the bottom, clear of the code and the key binds above it.
+        let (mut log_in, mut log_out) = (false, false);
+        egui::TopBottomPanel::bottom("discord").frame(Frame::new()).show_separator_line(false).show_inside(ui, |ui| {
+            ui.add_space(10.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+            ui.painter().rect(rect, 14.0, CARD, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+            let (title, about) = match (&self.saved.login, &self.logging_in) {
+                (Some(login), _) => (format!("Logged in as {}", login.name), "Macros you publish show in Discovery under this name."),
+                (None, Some(_)) => ("Logging in".into(), "Finish in your browser: Discord asks whether Lore may see who you are."),
+                (None, None) => ("Not logged in".into(), "Log in with Discord to publish macros to Discovery."),
+            };
+            ui.painter().text(rect.min + vec2(18.0, 10.0), Align2::LEFT_TOP, title, FontId::proportional(15.0), INK);
+            ui.painter().text(rect.min + vec2(18.0, 31.0), Align2::LEFT_TOP, about, FontId::proportional(13.0), MUTED);
+            let spot = Rect::from_min_max(pos2(rect.right() - 260.0, rect.top()), pos2(rect.right() - 18.0, rect.bottom()));
+            ui.scope_builder(UiBuilder::new().max_rect(spot).layout(Layout::right_to_left(Align::Center)), |ui| {
+                match (&self.saved.login, &self.logging_in) {
+                    (Some(_), _) => log_out = button(ui, None, "Log out", Kind::Plain).clicked(),
+                    (None, Some(_)) => log_in = button(ui, None, "Cancel", Kind::Plain).clicked(),
+                    (None, None) => log_in = button(ui, None, "Log in with Discord", Kind::Primary).clicked(),
+                }
+            });
+            ui.add_space(10.0);
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+            ui.painter().rect(rect, 14.0, CARD, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+            ui.painter().text(rect.min + vec2(18.0, 10.0), Align2::LEFT_TOP, "Discord status", FontId::proportional(15.0), INK);
+            let about = "Shows Lore on your Discord profile, with how many macros are on.";
+            ui.painter().text(rect.min + vec2(18.0, 31.0), Align2::LEFT_TOP, about, FontId::proportional(13.0), MUTED);
+            let switch = Rect::from_min_size(pos2(rect.right() - 56.0, rect.center().y - 11.0), vec2(38.0, 22.0));
+            if toggle_at(ui, switch, Id::new("discord"), &mut self.saved.discord, "Discord status").changed() {
+                self.sync();
+            }
+            if tray::AVAILABLE {
+                ui.add_space(10.0);
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+                ui.painter().rect(rect, 14.0, CARD, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+                ui.painter().text(rect.min + vec2(18.0, 10.0), Align2::LEFT_TOP, "Close to system tray", FontId::proportional(15.0), INK);
+                let about = "Closing the window keeps Lore in the system tray, with your macros on.";
+                ui.painter().text(rect.min + vec2(18.0, 31.0), Align2::LEFT_TOP, about, FontId::proportional(13.0), MUTED);
+                let switch = Rect::from_min_size(pos2(rect.right() - 56.0, rect.center().y - 11.0), vec2(38.0, 22.0));
+                toggle_at(ui, switch, Id::new("tray"), &mut self.saved.tray, "Close to system tray");
+            }
+        });
+        if log_in {
+            self.log_in(ui.ctx());
+        }
+        if log_out {
+            self.log_out(ui.ctx());
+        }
+        let was = self.ready();
+        head(ui, "Settings", about, |ui| {
+            // The one thing to do here until it is done; after that, a way to swap the code for a newer one.
+            if button(ui, Some(Icon::Paste), "Paste your code", if was { Kind::Plain } else { Kind::Primary }).clicked() {
+                // The clipboard comes back as a paste event, which replaces the code unless the box below has the caret.
+                ui.memory_mut(|memory| memory.surrender_focus(code_id()));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            // A code that has been read is kept out of sight, as it is long and nobody else's to see.
+            if was && button(ui, Some(Icon::Edit), if self.code_open { "Hide code" } else { "Edit code" }, Kind::Plain).clicked() {
+                self.code_open = !self.code_open;
+            }
+            ui.label(RichText::new(concat!("Lore ", env!("CARGO_PKG_VERSION"))).small().color(MUTED));
+        });
+        if !was || self.code_open {
+            let code = egui::ScrollArea::vertical().id_salt("code").max_height(96.0).show(ui, |ui| {
+                let edit = egui::TextEdit::multiline(&mut self.saved.settings).id(code_id()).font(egui::TextStyle::Monospace);
+                // A code is a few thousand characters; this is room for a far longer one.
+                let edit = edit.desired_rows(4).desired_width(f32::INFINITY).char_limit(200_000);
+                ui.add(edit.hint_text("Paste your settings code here").margin(Margin::same(12)))
+            });
+            if code.inner.changed() {
+                self.read_settings();
+                self.sync();
+                if !was && self.ready() {
+                    self.say(ui.ctx(), "Key binds read. You can add macros now.", false);
+                }
+            }
+            ui.add_space(2.0);
+        }
+        match &self.read {
+            Err(why) => note(ui, Icon::Warning, why, INK),
+            Ok(_) if self.saved.settings.trim().is_empty() => {
+                note(ui, Icon::Lock, "Lore needs this before it can add or run a macro. Your settings stay on this computer.", MUTED);
+            }
+            Ok(count) if self.binds.is_empty() => {
+                note(ui, Icon::Warning, &format!("Read {count} settings, but none is a keyboard bind. Lore stays locked until it has some."), INK);
+            }
+            Ok(count) => note(ui, Icon::Check, &format!("Read {count} settings, {} of them keyboard binds.", self.binds.len()), MUTED),
+        }
+        if self.binds.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().id_salt("binds").auto_shrink(false).show(ui, |ui| {
+            let width = ui.available_width();
+            let columns = (width / 250.0).floor().max(1.0) as usize;
+            let rows = self.binds.len().div_ceil(columns);
+            let (_, area) = ui.allocate_space(vec2(width, rows as f32 * 40.0 + 12.0));
+            ui.painter().rect(area, 14.0, CARD, Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+            for (n, bind) in self.binds.iter().enumerate() {
+                // Down each column in turn, so the list keeps the order the game gives it.
+                let cell = Rect::from_min_size(
+                    area.min + vec2((n / rows) as f32 * width / columns as f32, (n % rows) as f32 * 40.0 + 6.0),
+                    vec2(width / columns as f32, 40.0),
+                );
+                let cell = cell.shrink2(vec2(18.0, 0.0));
+                let key = bind.input.map_or(bind.key.as_str(), |input| input.name());
+                let all = ui.interact(cell, Id::new(("bind", n)), Sense::hover());
+                all.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, format!("{}: {key}", bind.action)));
+                let left = if bind.input.is_some() {
+                    let cap = Rect::from_min_size(pos2(cell.right() - key_width(ui, key), cell.center().y - 13.0), vec2(key_width(ui, key), 26.0));
+                    key_at(ui, cap, key);
+                    cap.left()
+                } else {
+                    // Nothing on it, or a key Lore has no way to press.
+                    all.on_hover_text(if key == "nil" { "No key is set for this in Rivals" } else { "Lore cannot press this key" });
+                    let text = if key == "nil" { "Not set" } else { key };
+                    let left = ui.painter().text(cell.right_center(), Align2::RIGHT_CENTER, text, FontId::proportional(13.0), MUTED).left();
+                    if key == "nil" {
+                        left
+                    } else {
+                        paint_icon(ui, pos2(left - 13.0, cell.center().y), Icon::Warning, INK, 1.0);
+                        left - 20.0
+                    }
+                };
+                let words = ui.painter().with_clip_rect(cell.with_max_x(left - 10.0).intersect(ui.clip_rect()));
+                words.text(cell.left_center(), Align2::LEFT_CENTER, &bind.action, FontId::proportional(14.5), INK);
+            }
+        });
+    }
+
+    /// The latest notice, or what to do while a key is awaited, in a plate that comes up from the bottom.
+    /// Shown on a first launch and after every update, once the intro is over, until its button is pressed: Lore
+    /// is free, so anyone who was charged for it was scammed. A black screen with the mark and the author's words
+    /// in red; Escape and clicks outside do not close it, and the button comes after a short wait.
+    fn not_for_sale(&mut self, ctx: &egui::Context, t: f32) {
+        if self.saved.seen == VERSION || self.intro {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let left = (NOTICE_WAIT - (now - *self.notice_from.get_or_insert(now))).max(0.0);
+        let shown = if left > 0.0 || calm() { f32::from(left <= 0.0) } else { glide(ctx, Id::new("notice button"), 0.0, 1.0) };
+        if left > 0.0 {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let mut close = false;
+        egui::Modal::new(Id::new("not for sale"))
+            .backdrop_color(Color32::BLACK)
+            .frame(Frame::new().fill(Color32::BLACK).inner_margin(Margin::same(36)))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.screen_rect().width() - 100.0).clamp(320.0, 900.0));
+                ui.vertical_centered(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(128.0), Sense::hover());
+                    paint_mark(ui.painter(), mark, t, 1.0, None);
+                    ui.add_space(26.0);
+                    for (text, size) in [(NOT_FOR_SALE, 38.0), (PAID_FOR_IT, 20.0)] {
+                        ui.add(egui::Label::new(RichText::new(text).size(size).color(WARNING)).wrap());
+                        ui.add_space(26.0);
+                    }
+                    // The seconds left, then the button in their place, rising a little as it fades in; the row
+                    // keeps its height so nothing above it moves.
+                    ui.scope(|ui| {
+                        ui.set_min_height(40.0);
+                        if left > 0.0 {
+                            ui.label(RichText::new((left.ceil() as u32).to_string()).size(24.0).color(MUTED));
+                        } else {
+                            ui.add_space((1.0 - shown) * 10.0);
+                            ui.set_opacity(shown);
+                            close = button(ui, None, "Continue", Kind::Primary).clicked();
+                        }
+                    });
+                });
+            });
+        if close {
+            self.saved.seen = VERSION.into();
+        }
+    }
+
+    fn toast(&self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let waiting = match self.binding {
+            Some(Target::Row(i)) => self.saved.macros.get(i).map(|m| m.name.as_str()),
+            Some(Target::Draft) => Some("the new macro"),
+            Some(Target::Switch) => Some("switching the macro on and off"),
+            None => None,
+        };
+        let waiting = waiting
+            .map(|name| (format!("Press the key or mouse button for {name}. For left or right click, hold it down. Esc cancels."), false, 1.0));
+        let said = self.notice.as_ref().map(|(what, bad, since)| {
+            let age = now - since;
+            (what.clone(), *bad, (age / 0.18).min((NOTICE - age) / 0.3).clamp(0.0, 1.0) as f32)
+        });
+        let Some((what, bad, shown)) = waiting.or(said) else { return };
+        let rise = if calm() { 0.0 } else { 12.0 * (1.0 - ease_out(shown)) };
+        let area =
+            egui::Area::new("toast".into()).order(egui::Order::Tooltip).anchor(Align2::CENTER_BOTTOM, vec2(self.side_width / 2.0, rise - 22.0));
+        area.interactable(false).show(ctx, |ui| {
+            ui.set_opacity(shown);
+            // Something that went wrong is told apart by its outline and its icon, not by a colour.
+            let edge = if bad { INK } else { LINE };
+            Frame::new().fill(RAISED).stroke(Stroke::new(1.0_f32, edge)).corner_radius(10).inner_margin(Margin::symmetric(14, 9)).show(ui, |ui| {
+                note(ui, if bad { Icon::Warning } else { Icon::Check }, &what, INK);
+            });
+        });
+        ctx.request_repaint();
+    }
+
+    /// The broken pi coming together, the name under it, then a fade into the app. A click or a key skips it.
+    fn intro(&mut self, ctx: &egui::Context, t: f32) {
+        let end = if calm() { 1.2 } else { INTRO } + INTRO_FADE;
+        let screen = ctx.screen_rect();
+        let skipped = egui::Area::new("intro".into()).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
+            let alpha = ((end - t) / INTRO_FADE).clamp(0.0, 1.0);
+            ui.painter().rect_filled(screen, 0.0, GROUND.gamma_multiply(alpha));
+            let size = (screen.height() * 0.36).clamp(120.0, 240.0);
+            let mark = Rect::from_center_size(screen.center() - vec2(0.0, size * 0.16), Vec2::splat(size));
+            // With less motion asked for, the pieces are simply in place.
+            paint_mark(ui.painter(), mark, t, alpha * (t / MOVE.0).min(1.0), Some(if calm() { MOVE.1 } else { t }));
+            // The name comes up as the pieces land, flickering as it does.
+            let landed = if calm() { 0.3 } else { MOVE.1 };
+            let ink = INK.gamma_multiply(alpha * ((t - landed + 0.15) / 0.2).clamp(0.0, 1.0));
+            paint_name(ui.painter(), pos2(screen.center().x, mark.bottom() - size * 0.08), Align2::CENTER_TOP, size * 0.26, t - MOVE.1, ink);
+            ui.allocate_rect(screen, Sense::click()).clicked()
+        });
+        let skipped = skipped.inner || ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+        if skipped && t < end - INTRO_FADE {
+            // Skipped while the page was still covered, so it comes up now.
+            self.page_since = ctx.input(|i| i.time);
+        }
+        self.intro = !skipped && t < end;
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let (t, now) = (self.started.elapsed().as_secs_f32(), ctx.input(|i| i.time));
+        // Closed with "Close to system tray" on: the window goes to the tray and the macros stay on. Quit from
+        // the tray icon's menu is a close like any other, and so is one that comes while Lore is in the tray
+        // (the system shutting down, say).
+        // First, before anything this frame hands the engine its macros again.
+        self.take_switched(ctx);
+        let to_tray = self.saved.tray && self.shot.is_none() && !tray::quitting() && !tray::hidden();
+        if to_tray && ctx.input(|i| i.viewport().close_requested()) && tray::hide() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Nothing is saved while the window is hidden, so it is saved now.
+            if let Some(storage) = frame.storage_mut() {
+                eframe::App::save(self, storage);
+                storage.flush();
+            }
+        }
+        // In the tray nothing is drawn and nothing asks for another frame, so Lore rests until it is brought back,
+        // which asks for one.
+        if tray::hidden() {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                tray::leave();
+            }
+            return;
+        }
+        self.take_capture(ctx);
+        self.take_replies(ctx);
+        match self.engine.recording(false) {
+            Recording::On(count) => self.recorded = Some(count),
+            Recording::Done(events) => self.take_recording(ctx, &events),
+            Recording::Off => self.recorded = None,
+        }
+        self.notice.take_if(|(_, _, since)| now - *since > NOTICE);
+        if let Some((i, _)) = self.leaving.take_if(|(_, since)| now - *since > LEAVE) {
+            self.saved.macros.remove(i);
+            // The one open in the maker keeps its place in the library, or stops being edited if it went.
+            match &mut self.editing {
+                Some((at, _)) if *at == i => self.editing = None,
+                Some((at, _)) if *at > i => *at -= 1,
+                _ => {}
+            }
+            self.sync();
+        }
+        for file in self.opened.try_iter().collect::<Vec<_>>() {
+            // Lore was started again, perhaps to open a file: this window comes forward and takes the file.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            if let Some(file) = file {
+                self.import_file(ctx, &file);
+            }
+        }
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|file| file.path.clone()).collect());
+        for file in dropped {
+            self.import_file(ctx, &file);
+        }
+        let pasted = ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Paste(text) = e { Some(text.clone()) } else { None }));
+        if let Some(text) = pasted.filter(|_| !self.intro) {
+            match self.page {
+                // With no text box on the page, a paste can only mean a macro.
+                Page::Library => self.import(ctx, &text),
+                // With the caret in the code box the paste goes in at the caret, as typing would.
+                Page::Settings if !ctx.memory(|memory| memory.has_focus(code_id())) => self.paste_code(ctx, text),
+                _ => {}
+            }
+        }
+
+        let target = if self.saved.narrow { 0.0 } else { 1.0 };
+        let open = slide(ctx, Id::new("side open"), target, target);
+        self.side_width = NARROW + (SIDE_WIDTH - NARROW) * open;
+        let margin = Margin::same((12.0 + 4.0 * open).round() as i8);
+        egui::SidePanel::left("side")
+            .exact_width(self.side_width)
+            .resizable(false)
+            .frame(Frame::new().fill(SIDE).inner_margin(margin))
+            .show(ctx, |ui| self.side(ui, t, open));
+        egui::CentralPanel::default().frame(Frame::new().fill(GROUND).inner_margin(Margin::symmetric(30, 24))).show(ctx, |ui| {
+            paint_monogram(ui, t);
+            // A page comes up into place as it opens.
+            let arrived = ease_out(((now - self.page_since) / 0.24) as f32);
+            ui.set_opacity(arrived);
+            if !calm() {
+                ui.add_space(10.0 * (1.0 - arrived));
+            }
+            if arrived < 1.0 {
+                ctx.request_repaint();
+            }
+            match self.page {
+                Page::Library if !self.ready() => self.gate(ui, "Your macros"),
+                Page::Market if !self.ready() => self.gate(ui, "Discovery"),
+                Page::Maker if !self.ready() => self.gate(ui, "Make a macro"),
+                Page::Maker => self.maker(ui),
+                Page::Library => self.library(ui),
+                Page::Market => self.market(ui),
+                Page::Settings => self.settings(ui),
+            }
+        });
+        self.toast(ctx);
+        self.not_for_sale(ctx, t);
+        if self.intro {
+            self.intro(ctx, t);
+        }
+
+        if let Some(shot) = &mut self.shot {
+            if t >= shot.seconds && !std::mem::replace(&mut shot.page, "asked".into()).eq("asked") {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
+            let taken =
+                ctx.input(|i| i.events.iter().find_map(|e| if let egui::Event::Screenshot { image, .. } = e { Some(image.clone()) } else { None }));
+            if let Some(image) = taken {
+                let saved = image::save_buffer(&shot.path, image.as_raw(), image.size[0] as u32, image.size[1] as u32, image::ColorType::Rgba8);
+                saved.unwrap_or_else(|e| eprintln!("could not save the picture: {e}"));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
+        if self.intro || self.shot.is_some() {
+            ctx.request_repaint();
+        } else if !ctx.input(|i| i.viewport().minimized.unwrap_or(false)) {
+            // The mark's gradient keeps drifting for as long as the mark can be seen. Behind another window it is
+            // drawn 10 times a second instead of 30: a frame was measured at about 2 ms of processor time, and
+            // behind a game that time is the game's.
+            ctx.request_repaint_after(Duration::from_millis(if ctx.input(|i| i.focused) { 33 } else { 100 }));
+        }
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        if let Some(at) = self.shot.as_ref().and_then(|shot| shot.hover) {
+            input.events.push(egui::Event::PointerMoved(at));
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.shot.is_none() {
+            eframe::set_value(storage, eframe::APP_KEY, &self.saved);
+        }
+    }
+}
+
+/// A name for each macro that stays the same while the list around it changes: what it is called and by whom,
+/// and which copy it is when two are alike.
+fn keys(macros: &[Macro]) -> Vec<Id> {
+    let alike = |a: &Macro, b: &Macro| a.name == b.name && a.author == b.author;
+    macros
+        .iter()
+        .enumerate()
+        .map(|(i, m)| Id::new(("row", &m.name, &m.author, macros[..i].iter().filter(|earlier| alike(earlier, m)).count())))
+        .collect()
+}
+
+/// How tall each step is in the maker's row of them.
+const NODE: f32 = 112.0;
+
+/// The line a wait sits on, across the middle of `rect`: it runs from one step to the next.
+fn dotted(ui: &Ui, rect: Rect) {
+    let mut x = rect.left();
+    while x < rect.right() {
+        ui.painter().line_segment([pos2(x, rect.center().y), pos2((x + 3.0).min(rect.right()), rect.center().y)], Stroke::new(1.5_f32, LINE));
+        x += 6.0;
+    }
+}
+
+/// A panel the maker's parts sit in.
+fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    Frame::new().fill(CARD).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(14).inner_margin(Margin::same(18)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add(ui);
+    });
+}
+
+/// What each kind of step is called in the maker, in the order `kind_of` numbers them.
+const KINDS: [&str; 5] = ["Tap", "Hold down", "Let go", "Wait", "Move the mouse"];
+
+fn kind_of(step: &Step) -> usize {
+    match step {
+        Step::Tap(_) => 0,
+        Step::Down(_) => 1,
+        Step::Up(_) => 2,
+        Step::Wait(_) => 3,
+        Step::Move(..) => 4,
+    }
+}
+
+/// The step made into another kind, keeping its key when both have one.
+fn with_kind(step: &Step, kind: usize) -> Step {
+    let key = match step {
+        Step::Tap(k) | Step::Down(k) | Step::Up(k) => k.clone(),
+        _ => "Space".into(),
+    };
+    match kind {
+        0 => Step::Tap(key),
+        1 => Step::Down(key),
+        2 => Step::Up(key),
+        3 => Step::Wait(20),
+        _ => Step::Move(0, 0),
+    }
+}
+
+/// What stops the macro being made from being kept, in words, or nothing when it can be.
+/// Switches off every other macro that is on with the same start key as macro `keep`, if it is on: one key starts
+/// one macro, so a press never sets off two that fight over the same keys. What it switched off, as a sentence.
+/// What to tell the player when a call to Lore's API came to nothing.
+fn failed(why: Failed) -> String {
+    match why {
+        Failed::LoggedOut => "Your login ran out. Log in again.".into(),
+        Failed::Said(why) => why,
+    }
+}
+
+fn one_per_key(macros: &mut [Macro], keep: usize) -> Option<String> {
+    let kept = macros.get(keep).filter(|m| m.enabled && !m.trigger.is_empty())?;
+    let (key, name) = (kept.trigger.clone(), kept.name.clone());
+    let mut off = Vec::new();
+    for (i, m) in macros.iter_mut().enumerate() {
+        if i != keep && m.enabled && m.trigger.eq_ignore_ascii_case(&key) {
+            m.enabled = false;
+            off.push(m.name.clone());
+        }
+    }
+    (!off.is_empty()).then(|| format!("{} switched off: {key} starts {name} now.", off.join(" and ")))
+}
+
+fn draft_problem(m: &Macro, binds: &[Bind]) -> Option<String> {
+    if m.name.trim().is_empty() {
+        return Some("Give it a name.".into());
+    }
+    if m.trigger.is_empty() {
+        return Some("Pick the key that fires it.".into());
+    }
+    if m.steps.is_empty() {
+        return Some("Add a step.".into());
+    }
+    let why = m.runnable(binds).err()?;
+    let why = why.strip_prefix(&format!("{}: ", m.name)).unwrap_or(&why);
+    let mut letters = why.chars();
+    Some(letters.next().map(|first| first.to_uppercase().chain(letters).collect::<String>() + ".").unwrap_or_default())
+}
+
+/// The box the settings code is kept in: a paste lands in it at the caret only while it has the caret.
+fn code_id() -> Id {
+    Id::new("settings code")
+}
+
+/// The page's title with what the page is for under it, and room on the right for the page's own controls.
+fn head(ui: &mut Ui, title: &str, about: &str, controls: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(28.0).color(INK));
+        ui.with_layout(Layout::right_to_left(Align::Center), controls);
+    });
+    ui.label(RichText::new(about).color(MUTED));
+    ui.add_space(12.0);
+}
+
+/// A line of words behind an icon.
+fn note(ui: &mut Ui, icon: Icon, text: &str, ink: egui::Color32) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+        paint_icon(ui, rect.center(), icon, ink, 1.0);
+        ui.label(RichText::new(text).color(ink));
+    });
+}
+
+fn mode_icon(mode: Mode) -> Icon {
+    match mode {
+        Mode::Press => Icon::Once,
+        Mode::Hold => Icon::Repeat,
+        Mode::Toggle => Icon::Switch,
+    }
+}
+
+/// The mark coming together with the name under it, as in the intro, in the room the page has left. `into` is
+/// how many seconds of it have played.
+fn loader(ui: &mut Ui, t: f32, into: f32, what: &str) {
+    let room = ui.available_rect_before_wrap();
+    ui.allocate_rect(room, Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, what));
+    let size = (room.height() * 0.34).clamp(90.0, 170.0);
+    let mark = Rect::from_center_size(room.center() - vec2(0.0, size * 0.3), Vec2::splat(size));
+    // It fades in as the intro does, and out just before the list takes its place.
+    let alpha = (into / MOVE.0).min((LOADING - into) / 0.2).clamp(0.0, 1.0);
+    // The pieces come in from beyond the page, so they are cut off at its edges and not drawn over the sidebar.
+    paint_mark(ui.painter(), mark, t, alpha, Some(into));
+    let ink = INK.gamma_multiply(alpha * ((into - MOVE.1 + 0.15) / 0.2).clamp(0.0, 1.0));
+    paint_name(ui.painter(), pos2(room.center().x, mark.bottom() - size * 0.08), Align2::CENTER_TOP, size * 0.26, into - MOVE.1, ink);
+    ui.ctx().request_repaint();
+}
+
+/// What was done to a row this frame: its switch changed, a new key was asked for, it is to be saved as a file,
+/// changed in the maker, published, or removed.
+struct Acted {
+    changed: bool,
+    bind: bool,
+    share: bool,
+    edit: bool,
+    publish: bool,
+    remove: bool,
+}
+
+/// One macro in the library: its switch, its name, its steps, the key that fires it, and ways to share and
+/// remove it.
+fn row(ui: &mut Ui, rect: Rect, key: Id, m: &mut Macro, binds: &[Bind], shown: f32, waiting: bool) -> Acted {
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(rect));
+    ui.set_opacity(shown);
+    let pointed = ui.rect_contains_pointer(rect);
+    let hover = glide(ui.ctx(), key.with("hover"), 0.0, f32::from(pointed));
+    ui.painter().rect_filled(rect.shrink2(vec2(6.0, 5.0)), 9.0, RAISED.gamma_multiply(0.55 * hover));
+    let mid = rect.center().y;
+
+    let switch = Rect::from_min_size(pos2(rect.left() + 18.0, mid - 11.0), vec2(38.0, 22.0));
+    let changed = toggle_at(&ui, switch, key.with("switch"), &mut m.enabled, &m.name).changed();
+    // A macro that is off steps back.
+    let live = glide(ui.ctx(), key.with("live"), f32::from(m.enabled), f32::from(m.enabled));
+
+    let remove = Rect::from_center_size(pos2(rect.right() - 30.0, mid), Vec2::splat(28.0));
+    let removed = icon_button_at(&ui, remove, key.with("remove"), Icon::Close, &format!("Remove {}", m.name)).clicked();
+    let share = remove.translate(vec2(-30.0, 0.0));
+    let shared = icon_button_at(&ui, share, key.with("share"), Icon::Share, &format!("Share {}", m.name));
+    let shared = shared.on_hover_text("Save it as a .lore file to send to someone").clicked();
+    let publish = share.translate(vec2(-30.0, 0.0));
+    let published = icon_button_at(&ui, publish, key.with("publish"), Icon::Grid, &format!("Publish {}", m.name));
+    let published = published.on_hover_text("Publish it to Discovery").clicked();
+    let edit = publish.translate(vec2(-30.0, 0.0));
+    let edited = icon_button_at(&ui, edit, key.with("edit"), Icon::Edit, &format!("Edit {}", m.name));
+    let edited = edited.on_hover_text("Change it in the macro maker").clicked();
+    let label = if waiting {
+        "Press a key"
+    } else if m.trigger.is_empty() {
+        "Pick a key"
+    } else {
+        m.trigger.as_str()
+    };
+    let cap = Rect::from_min_size(pos2(edit.left() - 10.0 - key_width(&ui, label), mid - 13.0), vec2(key_width(&ui, label), 26.0));
+    let bind = key_button_at(&ui, cap, key.with("key"), label, waiting).on_hover_text("Change the key that fires this macro").clicked();
+
+    let name = Rect::from_min_max(pos2(switch.right() + 14.0, rect.top()), pos2((switch.right() + 204.0).min(cap.left() - 12.0), rect.bottom()));
+    let words = ui.painter().with_clip_rect(name.intersect(ui.clip_rect()));
+    words.text(pos2(name.left(), mid - 9.0), Align2::LEFT_CENTER, &m.name, FontId::proportional(16.0), MUTED.lerp_to_gamma(INK, live));
+    if !m.description.is_empty() {
+        ui.interact(name, key.with("name"), Sense::hover()).on_hover_text(&m.description);
+    }
+    // The macro as the engine would run it, with the player's keys in.
+    match m.runnable(binds) {
+        Ok(real) => {
+            paint_icon(&ui, pos2(name.left() + 6.5, mid + 10.0), mode_icon(m.mode), MUTED, 1.0);
+            // With an on/off key the shorter name for how it runs, so the key fits beside it.
+            let short = match m.mode {
+                Mode::Press => "Once per press",
+                Mode::Hold => "While held",
+                Mode::Toggle => "Start and stop",
+            };
+            let says = if m.switch.is_empty() { m.mode.says().to_owned() } else { format!("{short} · {} on/off", m.switch) };
+            words.text(pos2(name.left() + 20.0, mid + 10.0), Align2::LEFT_CENTER, says, FontId::proportional(12.5), MUTED);
+            // The steps take whatever room is left, and play while the row is pointed at.
+            let steps = Rect::from_min_max(pos2(name.right() + 12.0, mid - 14.0), pos2(cap.left() - 16.0, mid + 14.0));
+            if steps.width() > 70.0 {
+                paint_steps(&ui, steps, &real.steps, hover_time(&ui, key.with("play"), pointed), 0.45 + 0.55 * live, m.mode != Mode::Press);
+            }
+        }
+        Err(why) => {
+            // It cannot run, and the reason takes the place of its steps.
+            let why = why.strip_prefix(&format!("{}: ", m.name)).unwrap_or(&why);
+            let why = format!("Cannot run: {why}.");
+            let line = Rect::from_min_max(pos2(name.left(), mid + 1.0), pos2(cap.left() - 16.0, mid + 19.0));
+            ui.interact(line, key.with("why"), Sense::hover())
+                .on_hover_text(&why)
+                .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &why));
+            paint_icon(&ui, pos2(line.left() + 6.5, line.center().y), Icon::Warning, INK, 1.0);
+            let words = ui.painter().with_clip_rect(line.intersect(ui.clip_rect()));
+            words.text(line.left_center() + vec2(20.0, 0.0), Align2::LEFT_CENTER, &why, FontId::proportional(12.5), INK);
+        }
+    }
+    Acted { changed, bind, share: shared, edit: edited, publish: published, remove: removed }
+}
+
+/// One macro in Discovery: its badge, what it is called and who made it. Returns whether Add was
+/// pressed, and whether the rest of the tile was, which opens the macro over the page.
+fn tile(ui: &mut Ui, rect: Rect, key: Id, m: &Macro, added: bool, shown: f32, face: Option<egui::TextureId>) -> (bool, bool) {
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(rect));
+    ui.multiply_opacity(shown);
+    let all = ui.interact(rect, key, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let by = if m.verified { format!("{}, a verified author", m.author) } else { m.author.clone() };
+    let by = if m.id.is_some() { format!("{by}, {} downloads", m.downloads) } else { by };
+    all.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Open {}, by {by}", m.name)));
+    let pointed = ui.rect_contains_pointer(rect);
+    let hover = glide(ui.ctx(), key.with("hover"), 0.0, f32::from(pointed));
+    // 0 until it is added, 1 after; on the way its edge lights and the check is drawn.
+    let have = glide(ui.ctx(), key.with("have"), f32::from(added), f32::from(added));
+    let edge = LINE.lerp_to_gamma(MUTED, (0.6 * hover).max(4.0 * have * (1.0 - have)));
+    ui.painter().rect(rect, 14.0, CARD.lerp_to_gamma(RAISED, 0.35 * hover), Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+    if all.has_focus() {
+        ui.painter().rect_stroke(rect, 14.0, Stroke::new(1.5_f32, INK), StrokeKind::Inside);
+    }
+
+    // A badge for how the macro runs, then its name over its author, who has a blue tick if verified.
+    let inner = rect.shrink2(vec2(16.0, 0.0));
+    let badge = Rect::from_center_size(pos2(inner.left() + 20.0, rect.center().y), Vec2::splat(40.0));
+    ui.painter().rect_filled(badge, 10.0, RAISED.lerp_to_gamma(Color32::from_gray(0x2e), hover));
+    paint_icon(&ui, badge.center(), mode_icon(m.mode), INK, 1.0);
+    let corner = Rect::from_center_size(pos2(inner.right() - 37.0, rect.center().y), vec2(74.0, 30.0));
+    let words = ui.painter().with_clip_rect(Rect::from_min_max(rect.min, pos2(corner.left() - 8.0, rect.bottom())).intersect(ui.clip_rect()));
+    words.text(badge.right_center() + vec2(12.0, -1.0), Align2::LEFT_BOTTOM, &m.name, FontId::proportional(17.0), INK);
+    // The author's picture, then their name.
+    paint_face(&ui, badge.right_center() + vec2(20.0, 11.0), 16.0, face);
+    let author = words.text(badge.right_center() + vec2(32.0, 3.0), Align2::LEFT_TOP, &m.author, FontId::proportional(12.5), MUTED);
+    if m.verified {
+        paint_tick(&ui, author.right_center() + vec2(11.0, 0.0));
+    }
+    // How many players have added it, for one that players published.
+    if m.id.is_some() {
+        let at = author.right_center() + vec2(if m.verified { 34.0 } else { 16.0 }, 0.0);
+        if words.clip_rect().contains(at + vec2(8.0, 0.0)) {
+            paint_icon(&ui, at, Icon::Download, MUTED, 1.0);
+        }
+        words.text(at + vec2(11.0, 0.0), Align2::LEFT_CENTER, short(m.downloads), FontId::proportional(12.5), MUTED);
+    }
+
+    let mut add = false;
+    if added {
+        ui.interact(corner, key.with("added"), Sense::hover()).widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, "Added"));
+        paint_icon(&ui, corner.left_center() + vec2(14.0, 0.0), Icon::Check, INK, have);
+        ui.painter().text(corner.right_center(), Align2::RIGHT_CENTER, "Added", FontId::proportional(14.0), MUTED.gamma_multiply(have));
+    } else {
+        add = button_at(&ui, corner, key.with("add"), Some(Icon::Plus), "Add", Kind::Primary).clicked();
+    }
+    (add, all.clicked() && !add)
+}
+
+/// A name in the overlay's list of facts.
+fn fact(ui: &mut Ui, name: &str) {
+    ui.label(RichText::new(name).color(MUTED));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_starts_one_macro_at_a_time() {
+        let make = |name: &str, trigger: &str, enabled| Macro { name: name.into(), trigger: trigger.into(), enabled, ..Macro::default() };
+        let mut macros = vec![make("Infinite Slides", "Mouse4", true), make("Crouch", "Mouse5", true), make("Double jump", "Mouse4", true)];
+        let said = one_per_key(&mut macros, 2);
+        assert_eq!(said.as_deref(), Some("Infinite Slides switched off: Mouse4 starts Double jump now."));
+        assert_eq!(macros.iter().map(|m| m.enabled).collect::<Vec<_>>(), [false, true, true]);
+        // Nothing to say when the key is its own, or the macro is off.
+        assert_eq!(one_per_key(&mut macros, 1), None);
+        assert_eq!(one_per_key(&mut macros, 0), None);
+    }
+
+    #[test]
+    fn the_maker_says_what_is_missing() {
+        let crouch = [Bind { action: "Crouch".into(), key: "LeftControl".into(), input: Input::named("LControl") }];
+        let mut m = Macro::default();
+        assert_eq!(draft_problem(&m, &crouch).as_deref(), Some("Give it a name."));
+        m.name = "Slide".into();
+        assert_eq!(draft_problem(&m, &crouch).as_deref(), Some("Pick the key that fires it."));
+        m.trigger = "Mouse5".into();
+        assert_eq!(draft_problem(&m, &crouch).as_deref(), Some("Add a step."));
+        m.steps = vec![Step::Tap("@Crouch".into()), Step::Wait(20)];
+        assert_eq!(draft_problem(&m, &crouch), None);
+        assert!(draft_problem(&m, &[]).is_some_and(|why| why.starts_with("Needs your Crouch key")));
+        m.mode = Mode::Hold;
+        m.steps.pop();
+        assert_eq!(draft_problem(&m, &crouch).as_deref(), Some("A repeating macro needs waits adding up to 5 ms or more, or an input limit."));
+    }
+
+    #[test]
+    fn a_step_keeps_its_key_when_it_changes_kind() {
+        assert_eq!(with_kind(&Step::Tap("@Jump".into()), 1), Step::Down("@Jump".into()));
+        assert_eq!(with_kind(&Step::Wait(40), 0), Step::Tap("Space".into()));
+        assert!((0..KINDS.len()).all(|n| kind_of(&with_kind(&Step::Wait(1), n)) == n));
+    }
+}
