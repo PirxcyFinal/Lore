@@ -171,6 +171,8 @@ struct App {
     /// A macro from the library open in the maker: where it is in the library, and the copy being changed. The
     /// maker's own unfinished macro waits untouched meanwhile.
     editing: Option<(usize, Macro)>,
+    /// A Discovery macro open in the maker, to change it there: the player's own, or anyone's for an admin.
+    listing: Option<Macro>,
     faces: Faces,
     /// When Discovery's list came up out of the loader, for its tiles to come in one after another from then.
     list_since: Option<f64>,
@@ -213,6 +215,8 @@ enum Reply {
     Listed(Result<Vec<Macro>, Failed>),
     LoggedIn(Result<Login, Failed>),
     Published(Result<Macro, Failed>),
+    /// A Discovery macro changed in place, as the API now lists it.
+    Changed(Result<Macro, Failed>),
     /// The logged-in player's name and picture now, checked when Lore starts.
     Named(Result<Login, Failed>),
     /// One of the player's own macros taken out of Discovery: its number there and its name.
@@ -317,6 +321,7 @@ impl App {
                         name,
                         avatar: std::env::var("LORE_AVATAR").unwrap_or_default(),
                         id: "shot".into(),
+                        admin: false,
                     }),
                     ..Default::default()
                 }
@@ -384,6 +389,7 @@ impl App {
             code_open: false,
             removing: None,
             editing,
+            listing: None,
             faces: Faces { known: HashMap::new(), lore: None },
             list_since: None,
             recorded: None,
@@ -485,6 +491,9 @@ impl App {
 
     /// The macro the maker is working on: one from the library being changed, or the maker's own.
     fn draft(&mut self) -> &mut Macro {
+        if let Some(m) = &mut self.listing {
+            return m;
+        }
         match &mut self.editing {
             Some((_, m)) => m,
             None => &mut self.saved.draft,
@@ -495,6 +504,7 @@ impl App {
     fn edit(&mut self, ctx: &egui::Context, i: usize) {
         let Some(m) = self.saved.macros.get(i) else { return };
         self.editing = Some((i, m.clone()));
+        self.listing = None;
         if self.binding.take_if(|target| matches!(target, Target::Draft | Target::Switch)).is_some() {
             self.engine.end_capture();
         }
@@ -565,12 +575,20 @@ impl App {
                 Reply::Published(Ok(m)) => {
                     self.say(ctx, format!("Published {}. It is in Discovery for everyone now.", m.name), false);
                 }
-                Reply::Published(Err(Failed::LoggedOut)) | Reply::Named(Err(Failed::LoggedOut)) => {
+                Reply::Published(Err(Failed::LoggedOut)) | Reply::Changed(Err(Failed::LoggedOut)) | Reply::Named(Err(Failed::LoggedOut)) => {
                     if self.saved.login.take().is_some() {
                         self.say(ctx, "Your login ran out. Log in again to publish.", true);
                     }
                 }
-                Reply::Published(Err(why)) => self.say(ctx, failed(why), true),
+                Reply::Published(Err(why)) | Reply::Changed(Err(why)) => self.say(ctx, failed(why), true),
+                Reply::Changed(Ok(m)) => {
+                    self.listing = None;
+                    self.say(ctx, format!("Saved {} to Discovery.", m.name), false);
+                    // Back to Discovery, which fetches the list afresh with the change in it.
+                    if self.page == Page::Maker {
+                        self.open(ctx, Page::Market);
+                    }
+                }
                 Reply::Named(Ok(now)) => {
                     if let Some(login) = &mut self.saved.login {
                         *login = Login { token: std::mem::take(&mut login.token), ..now };
@@ -985,22 +1003,31 @@ impl App {
             Keep,
             Share,
             Publish,
+            Change,
         }
         let mut fresh = false;
         let editing = self.editing.as_ref().map(|(i, _)| self.saved.macros.get(*i).map_or(String::new(), |m| m.name.clone()));
-        match &editing {
-            Some(name) => {
+        let listing = self.listing.as_ref().map(|m| (m.name.clone(), m.author.clone()));
+        let online = listing.is_some();
+        match (&listing, &editing) {
+            (Some((name, author)), _) => {
+                let about = format!("Changing {name} by {author} in Discovery. Save it there, or cancel to leave it as it was.");
+                head(ui, "Edit a Discovery macro", &about, |ui| fresh = button(ui, None, "Cancel", Kind::Quiet).clicked());
+            }
+            (None, Some(name)) => {
                 let about = format!("Changing {name} in your macros. Save the changes, or cancel to leave it as it was.");
                 head(ui, "Edit a macro", &about, |ui| fresh = button(ui, None, "Cancel", Kind::Quiet).clicked());
             }
-            None => {
+            (None, None) => {
                 let about = "Build one step by step, then keep it, send it as a file, or publish it to Discovery.";
                 head(ui, "Make a macro", about, |ui| fresh = button(ui, None, "Start again", Kind::Quiet).clicked());
             }
         }
         if fresh {
             // Cancelling an edit goes back to the maker's own macro, which was left as it was.
-            if self.editing.take().is_none() {
+            if self.listing.take().is_some() {
+                self.open(ui.ctx(), Page::Market);
+            } else if self.editing.take().is_none() {
                 self.saved.draft = Macro::default();
             }
             if self.binding.take_if(|target| matches!(target, Target::Draft | Target::Switch)).is_some() {
@@ -1021,9 +1048,9 @@ impl App {
         }
         let waiting = self.binding == Some(Target::Draft);
         let waiting_switch = self.binding == Some(Target::Switch);
-        let draft = match &mut self.editing {
-            Some((_, m)) => m,
-            None => &mut self.saved.draft,
+        let draft = match (&mut self.listing, &mut self.editing) {
+            (Some(m), _) | (None, Some((_, m))) => m,
+            (None, None) => &mut self.saved.draft,
         };
         let (binds, account) = (&self.binds, self.saved.login.as_ref().map(|login| &login.name));
         // The player's own binds first, as those are what a macro for anyone should press.
@@ -1037,12 +1064,18 @@ impl App {
         // The verdict and the ways out stay in reach under the steps, however many there are.
         egui::TopBottomPanel::bottom("maker actions").frame(Frame::new()).show_separator_line(false).show_inside(ui, |ui| {
             ui.add_space(12.0);
-            match draft_problem(draft, binds) {
+            match draft_problem(draft, binds, !online) {
                 Some(why) => note(ui, Icon::Warning, &why, MUTED),
                 None => note(ui, Icon::Check, "Ready. It presses your keys, and each player's own once shared.", MUTED),
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
+                if online {
+                    if button(ui, Some(Icon::Check), "Save to Discovery", Kind::Primary).clicked() {
+                        made = Some(Made::Change);
+                    }
+                    return;
+                }
                 let keep = if editing.is_some() { (Icon::Check, "Save changes") } else { (Icon::Plus, "Add to my macros") };
                 if button(ui, Some(keep.0), keep.1, Kind::Primary).clicked() {
                     made = Some(Made::Keep);
@@ -1060,9 +1093,10 @@ impl App {
                 }
             });
             ui.add_space(4.0);
-            let who = match account {
-                Some(name) => format!("Publishing as {name}. A published macro shows in Discovery for everyone."),
-                None => "Only players logged in with Discord can publish to Discovery.".into(),
+            let who = match (&listing, account) {
+                (Some((_, author)), _) => format!("It stays under {author}'s name, with its downloads. Players pick their own key for it."),
+                (None, Some(name)) => format!("Publishing as {name}. A published macro shows in Discovery for everyone."),
+                (None, None) => "Only players logged in with Discord can publish to Discovery.".into(),
             };
             ui.label(RichText::new(who).small().color(MUTED));
         });
@@ -1083,17 +1117,20 @@ impl App {
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Fires on").color(MUTED));
-                    let label = if waiting {
-                        "Press a key"
-                    } else if draft.trigger.is_empty() {
-                        "Pick a key"
-                    } else {
-                        draft.trigger.as_str()
-                    };
-                    let (cap, _) = ui.allocate_exact_size(vec2(key_width(ui, label), 26.0), Sense::hover());
-                    bind = key_button_at(ui, cap, Id::new("draft key"), label, waiting).clicked();
-                    ui.add_space(16.0);
+                    // A Discovery macro has no key of its own: each player picks one when they add it.
+                    if !online {
+                        ui.label(RichText::new("Fires on").color(MUTED));
+                        let label = if waiting {
+                            "Press a key"
+                        } else if draft.trigger.is_empty() {
+                            "Pick a key"
+                        } else {
+                            draft.trigger.as_str()
+                        };
+                        let (cap, _) = ui.allocate_exact_size(vec2(key_width(ui, label), 26.0), Sense::hover());
+                        bind = key_button_at(ui, cap, Id::new("draft key"), label, waiting).clicked();
+                        ui.add_space(16.0);
+                    }
                     for (mode, label) in [(Mode::Press, "Once per press"), (Mode::Hold, "While held"), (Mode::Toggle, "Start and stop")] {
                         if chip(ui, Some(mode_icon(mode)), label, draft.mode == mode).clicked() {
                             draft.mode = mode;
@@ -1102,26 +1139,28 @@ impl App {
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let about = ui.label(RichText::new("On/off key").color(MUTED));
-                    about.on_hover_text("A key that switches this macro on and off while you play, so you need not come back to Lore");
-                    let label = if waiting_switch {
-                        "Press a key"
-                    } else if draft.switch.is_empty() {
-                        "None"
-                    } else {
-                        draft.switch.as_str()
-                    };
-                    let (cap, _) = ui.allocate_exact_size(vec2(key_width(ui, label), 26.0), Sense::hover());
-                    bind_switch =
-                        key_button_at(ui, cap, Id::new("draft switch"), label, waiting_switch).on_hover_text("Pick the on/off key").clicked();
-                    if !draft.switch.is_empty() {
-                        let clear = Rect::from_center_size(pos2(cap.right() + 18.0, cap.center().y), vec2(26.0, 26.0));
-                        ui.allocate_rect(Rect::from_min_max(cap.right_top(), clear.right_bottom()), Sense::hover());
-                        if icon_button_at(ui, clear, Id::new("clear switch"), Icon::Close, "Clear the on/off key").clicked() {
-                            draft.switch.clear();
+                    if !online {
+                        let about = ui.label(RichText::new("On/off key").color(MUTED));
+                        about.on_hover_text("A key that switches this macro on and off while you play, so you need not come back to Lore");
+                        let label = if waiting_switch {
+                            "Press a key"
+                        } else if draft.switch.is_empty() {
+                            "None"
+                        } else {
+                            draft.switch.as_str()
+                        };
+                        let (cap, _) = ui.allocate_exact_size(vec2(key_width(ui, label), 26.0), Sense::hover());
+                        bind_switch =
+                            key_button_at(ui, cap, Id::new("draft switch"), label, waiting_switch).on_hover_text("Pick the on/off key").clicked();
+                        if !draft.switch.is_empty() {
+                            let clear = Rect::from_center_size(pos2(cap.right() + 18.0, cap.center().y), vec2(26.0, 26.0));
+                            ui.allocate_rect(Rect::from_min_max(cap.right_top(), clear.right_bottom()), Sense::hover());
+                            if icon_button_at(ui, clear, Id::new("clear switch"), Icon::Close, "Clear the on/off key").clicked() {
+                                draft.switch.clear();
+                            }
                         }
+                        ui.add_space(16.0);
                     }
-                    ui.add_space(16.0);
                     let about = ui.label(RichText::new("Input limit").color(MUTED));
                     let about = about.on_hover_text(
                         "The most keys it presses a second. It holds back a macro that is faster than the game can follow, \
@@ -1350,12 +1389,20 @@ impl App {
         }
         let Some(made) = made else { return };
         let ctx = ui.ctx();
-        if made == Made::Publish && self.saved.login.is_none() {
+        if matches!(made, Made::Publish | Made::Change) && self.saved.login.is_none() {
             return self.log_in(ctx);
         }
         let draft = self.draft().clone();
-        if let Some(why) = draft_problem(&draft, &self.binds) {
+        if let Some(why) = draft_problem(&draft, &self.binds, made != Made::Change) {
             return self.say(ctx, why, true);
+        }
+        // It stays open until the API takes it, so a refusal can be put right.
+        if made == Made::Change
+            && let (Some(id), Some(login)) = (draft.id, &self.saved.login)
+        {
+            let (token, m) = (login.token.clone(), Macro { trigger: String::new(), switch: String::new(), ..draft });
+            self.say(ctx, format!("Saving {} to Discovery...", m.name), false);
+            return self.call(ctx, move || Reply::Changed(api::change(&token, id, &m)));
         }
         if made == Made::Keep
             && let Some((i, _)) = self.editing.take()
@@ -1382,6 +1429,7 @@ impl App {
             }
             Made::Share => self.share(ctx, &m),
             Made::Publish => self.publish(ctx, &m),
+            Made::Change => {}
         }
     }
 
@@ -1582,7 +1630,9 @@ impl App {
         let face = self.faces.of(ctx, &self.reply, &m.author, &m.avatar);
         // The player's own, by their Discord ID: names aren't unique.
         let own = m.id.is_some() && self.saved.login.as_ref().is_some_and(|login| !login.id.is_empty() && login.id == m.author_id);
-        let mut remove = false;
+        // An admin can change or take down anyone's; the API checks it again.
+        let admin = m.id.is_some() && self.saved.login.as_ref().is_some_and(|login| login.admin);
+        let (mut remove, mut change) = (false, false);
         let id = Id::new("detail");
         // It rises into place as it fades in.
         let area = egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, vec2(self.side_width / 2.0, 14.0 * (1.0 - shown)));
@@ -1678,8 +1728,9 @@ impl App {
                 } else {
                     add = button(ui, Some(Icon::Plus), "Add to my macros", Kind::Primary).clicked();
                 }
-                // Its author can take it down. The first press asks, a second one within a few seconds does it.
-                if own {
+                // Its author, or an admin, can change it or take it down. The first press of Remove asks, a second
+                // one within a few seconds does it.
+                if own || admin {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let asked = self.removing.is_some_and(|at| now - at < 4.0);
                         let label = if asked { "Press again to take it down" } else { "Remove from Discovery" };
@@ -1687,6 +1738,7 @@ impl App {
                             remove = asked;
                             self.removing = (!asked).then_some(now);
                         }
+                        change = button(ui, Some(Icon::Edit), "Edit", Kind::Plain).clicked();
                         if asked {
                             ui.ctx().request_repaint();
                         }
@@ -1702,7 +1754,15 @@ impl App {
                 Reply::Removed(id, name, removed)
             });
         }
-        if close || add || remove || response.should_close() {
+        if change {
+            self.editing = None;
+            if self.binding.take_if(|target| matches!(target, Target::Draft | Target::Switch)).is_some() {
+                self.engine.end_capture();
+            }
+            self.listing = Some(m.clone());
+            self.open(ctx, Page::Maker);
+        }
+        if close || add || remove || change || response.should_close() {
             self.detail = None;
             self.removing = None;
         }
@@ -2164,17 +2224,19 @@ fn one_per_key(macros: &mut [Macro], keep: usize) -> Option<String> {
     (!off.is_empty()).then(|| format!("{} switched off: {key} starts {name} now.", off.join(" and ")))
 }
 
-fn draft_problem(m: &Macro, binds: &[Bind]) -> Option<String> {
+/// What is wrong with a macro in the maker. A Discovery macro being changed has no key of its own, and is not run
+/// here, so it needs only to keep Lore's rules, not to have the admin's own binds.
+fn draft_problem(m: &Macro, binds: &[Bind], runs_here: bool) -> Option<String> {
     if m.name.trim().is_empty() {
         return Some("Give it a name.".into());
     }
-    if m.trigger.is_empty() {
+    if runs_here && m.trigger.is_empty() {
         return Some("Pick the key that fires it.".into());
     }
     if m.steps.is_empty() {
         return Some("Add a step.".into());
     }
-    let why = m.runnable(binds).err()?;
+    let why = if runs_here { m.runnable(binds).err()? } else { m.check().err()? };
     let why = why.strip_prefix(&format!("{}: ", m.name)).unwrap_or(&why);
     let mut letters = why.chars();
     Some(letters.next().map(|first| first.to_uppercase().chain(letters).collect::<String>() + ".").unwrap_or_default())
@@ -2393,17 +2455,21 @@ mod tests {
     fn the_maker_says_what_is_missing() {
         let crouch = [Bind { action: "Crouch".into(), key: "LeftControl".into(), input: Input::named("LControl") }];
         let mut m = Macro::default();
-        assert_eq!(draft_problem(&m, &crouch).as_deref(), Some("Give it a name."));
+        assert_eq!(draft_problem(&m, &crouch, true).as_deref(), Some("Give it a name."));
         m.name = "Slide".into();
-        assert_eq!(draft_problem(&m, &crouch).as_deref(), Some("Pick the key that fires it."));
+        assert_eq!(draft_problem(&m, &crouch, true).as_deref(), Some("Pick the key that fires it."));
         m.trigger = "Mouse5".into();
-        assert_eq!(draft_problem(&m, &crouch).as_deref(), Some("Add a step."));
+        assert_eq!(draft_problem(&m, &crouch, true).as_deref(), Some("Add a step."));
         m.steps = vec![Step::Tap("@Crouch".into()), Step::Wait(20)];
-        assert_eq!(draft_problem(&m, &crouch), None);
-        assert!(draft_problem(&m, &[]).is_some_and(|why| why.starts_with("Needs your Crouch key")));
+        assert_eq!(draft_problem(&m, &crouch, true), None);
+        assert!(draft_problem(&m, &[], true).is_some_and(|why| why.starts_with("Needs your Crouch key")));
+        // A Discovery macro being changed needs neither a key of its own nor the admin's binds.
+        let listed = Macro { trigger: String::new(), ..m.clone() };
+        assert_eq!(draft_problem(&listed, &[], false), None);
         m.mode = Mode::Hold;
         m.steps.pop();
-        assert_eq!(draft_problem(&m, &crouch).as_deref(), Some("A repeating macro needs waits adding up to 5 ms or more, or an input limit."));
+        assert_eq!(draft_problem(&m, &crouch, true).as_deref(), Some("A repeating macro needs waits adding up to 5 ms or more, or an input limit."));
+        assert!(draft_problem(&Macro { trigger: String::new(), ..m }, &[], false).is_some_and(|why| why.starts_with("A repeating macro")));
     }
 
     #[test]

@@ -170,6 +170,8 @@ Two more settings sit under the key that fires it. **On/off key** is a key that 
 
 To take one of yours down, open it in Discovery and press **Remove from Discovery**, then press it again to confirm. It stays in your macros.
 
+To change one of yours, open it in Discovery and press **Edit**: it opens in the maker, and **Save to Discovery** puts the change up, keeping its downloads. Admins (the Discord IDs in the API's `LORE_ADMINS`) get **Edit** and **Remove from Discovery** on everyone's macros.
+
 Discovery lists each macro once: one that plays the same as a macro already there (the same keys, order and waits, whatever it's called) is turned down, and Lore says which one it matches.
 
 **Logging in.** Publishing needs a Discord login. Press **Log in with Discord** in Settings (or **Log in to publish** in the maker), approve it in your browser, and come back to Lore. Lore only asks Discord who you are: your name and picture. The login lasts 30 days, and **Log out** in Settings ends it.

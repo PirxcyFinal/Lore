@@ -21,6 +21,9 @@ pub struct Login {
     /// Their Discord ID, which is how Lore knows which macros in Discovery are theirs.
     #[serde(default)]
     pub id: String,
+    /// Whether the API counts them as an admin, who can change or take down anyone's macro in Discovery.
+    #[serde(default)]
+    pub admin: bool,
 }
 
 /// Where Discord keeps profile pictures: the only place Lore fetches one from, so a macro can't send it elsewhere.
@@ -95,10 +98,17 @@ fn who(token: String, user: &serde_json::Value) -> Result<Login, Failed> {
     let (Some(name), Some(id)) = (user["name"].as_str(), user["id"].as_str()) else {
         return Err(Failed::Said("Lore's API did not say who you are".into()));
     };
-    Ok(Login { token, name: name.into(), avatar: user["avatar"].as_str().unwrap_or_default().into(), id: id.into() })
+    let (avatar, admin) = (user["avatar"].as_str().unwrap_or_default().into(), user["admin"].as_bool().unwrap_or_default());
+    Ok(Login { token, name: name.into(), avatar, id: id.into(), admin })
 }
 
-/// Takes one of the player's own macros out of Discovery.
+/// Changes a macro in Discovery in place: one of the player's own, or anyone's for an admin. Its author stays.
+pub fn change(token: &str, id: u64, m: &Macro) -> Result<Macro, Failed> {
+    let sent = agent().put(format!("{}/macros/{id}", base())).header("authorization", format!("Bearer {token}")).content_type("application/json");
+    read(&answer(sent.send(m.shared()))?)
+}
+
+/// Takes a macro out of Discovery: one of the player's own, or anyone's for an admin.
 pub fn remove(token: &str, id: u64) -> Result<(), Failed> {
     answer(agent().delete(format!("{}/macros/{id}", base())).header("authorization", format!("Bearer {token}")).call()).map(drop)
 }
@@ -245,7 +255,8 @@ mod tests {
     }
 
     /// Against a lore-api running at LORE_API, with LORE_CODE a login code put in its database by hand (as
-    /// Discord can't be clicked through in a test). Logs in, publishes, lists, and logs out.
+    /// Discord can't be clicked through in a test), and its Discord ID in LORE_ADMINS. Logs in, publishes, changes, lists,
+    /// and logs out.
     #[test]
     #[ignore = "needs a lore-api running at LORE_API and a login code in LORE_CODE"]
     fn logs_in_publishes_and_lists_against_a_running_api() {
@@ -276,6 +287,11 @@ mod tests {
         // Adding it counts once from here, however often.
         assert_eq!((downloaded(published.id.unwrap()), downloaded(published.id.unwrap())), (Ok(1), Ok(1)));
         assert!(list().unwrap().iter().any(|m| m.name == "Test hop" && m.downloads == 1 && m.updated > 0));
+        // The test server counts this login as an admin. Changed in place, a macro keeps its number and downloads.
+        assert!(login.admin);
+        let changed = change(&login.token, published.id.unwrap(), &Macro { description: "Changed".into(), ..published.clone() }).unwrap();
+        assert_eq!((changed.id, changed.downloads, changed.description.as_str()), (published.id, 1, "Changed"));
+        assert!(matches!(change(&login.token, 999_999, &published), Err(Failed::Said(_))));
         // Its author can take it down, and then it's gone from the list.
         assert_eq!(published.author_id, login.id);
         remove(&login.token, published.id.unwrap()).unwrap();
