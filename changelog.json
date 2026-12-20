@@ -1,0 +1,32 @@
+{
+  "versions": [
+    {
+      "version": "1.1.0",
+      "date": "2026-12-20",
+      "changes": [
+        "A second look, Modern: an icon dock at the bottom in place of the sidebar, with the glow of Lore's mark round whatever is selected. Pick Simple or Modern under Settings, Appearance; both share your library and settings.",
+        "Liquid motion: the selection in the dock and the sidebar stretches out, breaks into drops and merges back into one as you go from page to page, and small drops move in and out of it while it rests. Pages slide in from the side their tab is on.",
+        "An About page: what changed in each version, a button to check for updates, and where Lore comes from. After an update, a window lists what is new.",
+        "27 languages. Lore starts in your system's language, and Settings can pick another.",
+        "Take a point: in the maker you get three seconds to put the pointer where you want it, and Lore keeps that place for a step to move to or click. It holds its place when the Roblox window changes size.",
+        "Loop, a fifth way to run a macro: its steps go round for as long as the macro is on, with no key to start it.",
+        "Eight intros: the original and seven variations, picked at random at startup and when Discovery or the maker opens, with the pieces bursting into sparks as they meet. The same one never plays twice in a row, and Esc skips it.",
+        "The keyboard and mouse under your macros zoom in on what you point at, and the mouse turns to show its side buttons.",
+        "Discovery cards lift as you point at them, and a verified author's card glows violet.",
+        "Lore says when a newer version is out, can show an announcement, and can have macro playback paused from its API if something goes wrong.",
+        "Lore's API is versioned: this version talks to it under /v1."
+      ]
+    },
+    {
+      "version": "1.0.0",
+      "date": "2026-12-19",
+      "changes": [
+        "First release: macros for Roblox Rivals that press your own key binds, read from your settings code.",
+        "Discovery, with ready-made macros and the ones other players publish under their Discord name.",
+        "A macro maker with steps that drag into place, key recording, images to click, mouse moves and the wheel.",
+        "Four ways to run a macro: once per press, while held, start and stop, and snap tap.",
+        "A keyboard to drop macros on, pins, .lore files, Roblox Chat detection, the system tray and a Discord status."
+      ]
+    }
+  ]
+}

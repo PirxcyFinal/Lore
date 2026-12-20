@@ -6,6 +6,7 @@
 //! are Roblox's names for keys ("LeftControl", "MouseButton2", "One"); one Lore does not know is listed as a key
 //! it cannot press.
 
+use crate::lang::tr;
 use crate::macros::Input;
 
 const HOTKEY: &str = "Hotkey MouseKeyboard";
@@ -29,7 +30,7 @@ pub fn read(text: &str) -> Result<(usize, Vec<Bind>, Option<bool>), String> {
     let plain: String =
         if text.starts_with('[') { text.into() } else { text.chars().rev().filter_map(|c| char::from_u32((c as u32).wrapping_sub(1))).collect() };
     let settings: Vec<(String, serde_json::Value)> =
-        serde_json::from_str(&plain).map_err(|_| "That is not a Rivals settings code. Copy it again from the game's settings.")?;
+        serde_json::from_str(&plain).map_err(|_| tr!("That is not a Rivals settings code. Copy it again from the game's settings."))?;
     let mut binds: Vec<Bind> = Vec::new();
     let easy_slide = settings.iter().find(|(name, _)| name == "Easy Slide").and_then(|(_, on)| on.as_bool());
     for (name, value) in &settings {

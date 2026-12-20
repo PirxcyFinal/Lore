@@ -4,32 +4,32 @@
 //! Widgets that end in `_at` are drawn into a rectangle the caller has worked out; the rows and tiles place
 //! their own parts, which is what lets them slide to a new place when a list changes.
 
+use crate::lang;
 use crate::logo;
 use crate::macros::Step;
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, FontFamily, FontId, Id, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-// The app is black and white. The only colour in it is the mark's, and the blue of a verified author's tick.
-pub const GROUND: Color32 = Color32::from_gray(0x08);
-pub const SIDE: Color32 = Color32::from_gray(0x0d);
-pub const CARD: Color32 = Color32::from_gray(0x13);
+pub const GROUND: Color32 = Color32::from_rgb(12, 12, 15);
+pub const CHROME: Color32 = Color32::from_rgb(19, 18, 24);
+pub const CARD: Color32 = Color32::from_rgb(23, 22, 27);
+pub const DOCK_ACTIVE: Color32 = Color32::from_rgb(63, 46, 91);
+pub const DOCK_EDGE: Color32 = Color32::from_rgb(123, 94, 175);
 /// Sunk into a card: where a macro's steps are drawn.
 pub const WELL: Color32 = Color32::from_gray(0x0a);
 /// Buttons, key caps, and anything else that stands up from its ground.
 pub const RAISED: Color32 = Color32::from_gray(0x1f);
 const RAISED_LIT: Color32 = Color32::from_gray(0x2e);
-pub const LINE: Color32 = Color32::from_gray(0x29);
+pub const LINE: Color32 = Color32::from_rgb(46, 44, 54);
 pub const INK: Color32 = Color32::from_gray(0xf2);
 pub const MUTED: Color32 = Color32::from_gray(0xa3);
-/// White fills, which carry black text: the main button, a switch that is on, the chosen filter.
-const PAPER: Color32 = Color32::from_gray(0xe6);
-const PAPER_LIT: Color32 = Color32::WHITE;
 const BLUE: Color32 = Color32::from_rgb(0x1d, 0x9b, 0xf0);
-/// The double behind the name while it glitches, which is the mark's own colour.
-const VIOLET: Color32 = Color32::from_rgb(0x7c, 0x3a, 0xed);
+/// The violet behind the glitching wordmark and verified Discovery cards.
+pub const VIOLET: Color32 = Color32::from_rgb(0x7c, 0x3a, 0xed);
 
 /// The intro's motion is "Easing", Motion Prompt #009 (MIT, Shohei Ohtaki), with its values kept: the pieces
 /// travel 316 points along cubic-bezier(.86, 0, .14, 1) from 0.2 s to 1.75 s. Where the sample then goes back,
@@ -41,6 +41,20 @@ pub const MOVE: (f32, f32) = (0.2, 1.75);
 const FROM: [f32; 4] = [-1.0, 1.0, -1.0, 1.0];
 /// How long the shutter is open for the pieces' motion blur.
 const SHUTTER: f32 = 1.0 / 30.0;
+/// The cracks' own motion, as keyframes: seconds after the mark lands, how open the cracks are then (0 is the pi
+/// whole, 1 the pieces where they rest), and the cubic-bezier that carries them there from the keyframe before.
+/// The pieces meet whole and hold for a beat; the blow throws them wide, they recoil past their places and settle.
+const CRACK: [(f32, f32, [f32; 4]); 5] = [
+    (0.0, 0.0, [0.0, 0.0, 1.0, 1.0]),
+    (0.06, 0.0, [0.0, 0.0, 1.0, 1.0]),
+    (0.2, 1.7, [0.05, 0.7, 0.1, 1.0]),
+    (0.42, 0.8, [0.45, 0.0, 0.55, 1.0]),
+    (0.72, 1.0, [0.25, 0.1, 0.25, 1.0]),
+];
+/// How long after the foot each piece gives way: the chip next, then the right half of the bar.
+const LATE: [f32; 4] = [0.0, 0.1, 0.0, 0.05];
+/// In the app the mark mends and breaks again this often, and the mending takes this long at the end of it.
+const MEND: (f32, f32) = (10.0, 0.5);
 
 static CALM: AtomicBool = AtomicBool::new(false);
 
@@ -49,9 +63,9 @@ pub fn calm() -> bool {
     CALM.load(Relaxed)
 }
 
-/// Fonts, colours and spacing for egui's own widgets, and the answer `calm` gives.
-pub fn style(ctx: &egui::Context) {
-    CALM.store(reduced_motion(), Relaxed);
+/// The fonts for the language the interface is in. False when that language is written in letters Lore's own font
+/// lacks and the system has no font for them either; the fonts are then as they were.
+pub fn fonts(ctx: &egui::Context) -> bool {
     let mut fonts = egui::FontDefinitions::default();
     // All the text is Coolvetica; egui's own fonts stay behind it, for the characters it lacks.
     fonts.font_data.insert("coolvetica".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/Coolvetica-Regular.otf"))));
@@ -65,7 +79,28 @@ pub fn style(ctx: &egui::Context) {
         flicker.insert(0, "consolas".into());
     }
     fonts.families.insert(FontFamily::Name("glitch".into()), flicker);
+    // Japanese, Korean and Chinese are drawn by a font of the system's, behind Coolvetica, which keeps the Latin
+    // letters and the digits. Such a font is tens of megabytes, so only the one in use is read.
+    let wanted = lang::now().fonts;
+    if !wanted.is_empty() {
+        let Some((font, index)) = wanted.iter().find_map(|(path, index)| Some((std::fs::read(path).ok()?, *index))) else { return false };
+        fonts.font_data.insert("language".into(), Arc::new(egui::FontData { index, ..egui::FontData::from_owned(font) }));
+        for family in fonts.families.values_mut() {
+            family.insert(1, "language".into());
+        }
+    }
     ctx.set_fonts(fonts);
+    true
+}
+
+/// Fonts, colours and spacing for egui's own widgets, and the answer `calm` gives.
+pub fn style(ctx: &egui::Context) {
+    CALM.store(reduced_motion(), Relaxed);
+    // A language of the system's that cannot be drawn here is not one to start in.
+    if !fonts(ctx) {
+        lang::set("en");
+        fonts(ctx);
+    }
 
     ctx.all_styles_mut(|style| {
         use egui::TextStyle::*;
@@ -86,7 +121,7 @@ pub fn style(ctx: &egui::Context) {
         v.window_stroke = Stroke::new(1.0_f32, LINE);
         v.extreme_bg_color = WELL;
         v.hyperlink_color = INK;
-        v.selection.bg_fill = Color32::from_gray(0x4d);
+        v.selection.bg_fill = DOCK_ACTIVE;
         v.selection.stroke = Stroke::new(1.0_f32, INK);
         v.widgets.noninteractive.fg_stroke.color = INK;
         v.widgets.noninteractive.bg_stroke.color = LINE;
@@ -133,6 +168,55 @@ pub fn slide(ctx: &egui::Context, id: Id, from: f32, to: f32) -> f32 {
     if calm() { to } else { glide(ctx, id, from, to) }
 }
 
+/// Sample moving type along its path and soften the trailing edges of panels. Reuse
+/// the laid-out glyphs; never replay the widgets, hit tests, or large device meshes.
+pub fn with_trail<R>(ui: &mut Ui, trail: Vec2, draw: impl FnOnce(&mut Ui) -> R) -> R {
+    use egui::Shape;
+    if calm() || trail.length_sq() < 1.0 {
+        return draw(ui);
+    }
+    let layer = ui.layer_id();
+    let first = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx());
+    let result = draw(ui);
+    let trail = trail * (18.0 / trail.length()).min(1.0);
+    let strength = (trail.length() / 10.0).min(1.0);
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        for i in first.0..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |entry| {
+                let mut samples = match &entry.shape {
+                    Shape::Text(text) if text.galley.size().x >= 32.0 => (1..=5)
+                        .map(|n| {
+                            let mut echo = text.clone();
+                            echo.pos += trail * (n as f32 / 5.0);
+                            echo.opacity_factor *= strength * (6 - n) as f32 * 0.022;
+                            Shape::Text(echo)
+                        })
+                        .collect::<Vec<_>>(),
+                    Shape::Rect(panel) if panel.rect.width() >= 70.0 && panel.fill.a() > 0 && panel.blur_width == 0.0 => {
+                        let tint = VIOLET.gamma_multiply(0.18 * strength * panel.fill.a() as f32 / 255.0);
+                        let tail = panel.rect.union(panel.rect.translate(trail));
+                        vec![egui::epaint::RectShape::filled(tail, panel.corner_radius, tint).with_blur_width(12.0).into()]
+                    }
+                    _ => return,
+                };
+                samples.push(std::mem::replace(&mut entry.shape, Shape::Noop));
+                entry.shape = Shape::Vec(samples);
+            });
+        }
+    });
+    result
+}
+
+/// A soft rim in the mark's own violet and pink.
+pub fn dock_glow(painter: &egui::Painter, rect: Rect, strength: f32) {
+    for (offset, x) in [(-3, 0.1), (3, 0.9)] {
+        let color = mark_colour(x, 0.15, 0.0).gamma_multiply(0.65 * strength);
+        let glow = egui::epaint::Shadow { offset: [offset, 0], blur: 14, spread: 1, color };
+        painter.add(glow.as_shape(rect, 20.0));
+    }
+}
+
 /// 0 to 1, fast at first and slowing to a stop.
 pub fn ease_out(x: f32) -> f32 {
     1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
@@ -153,6 +237,45 @@ fn feel(ui: &Ui, response: &Response) -> (f32, f32) {
 pub fn mark_colour(x: f32, y: f32, t: f32) -> Color32 {
     let [r, g, b] = logo::color(x, y, t).map(|c| (c * 255.0) as u8);
     Color32::from_rgb(r, g, b)
+}
+
+// Pull the pink stops toward violet, retaining enough light for type on graphite.
+fn accent(phase: f32) -> Color32 {
+    mark_colour(phase / 0.55, 0.0, 0.0).lerp_to_gamma(VIOLET, 0.30).lerp_to_gamma(INK, 0.27)
+}
+
+fn phase(ctx: &egui::Context) -> f32 {
+    if calm() { 0.0 } else { ctx.input(|i| (-i.time / 8.0).rem_euclid(1.0) as f32) }
+}
+
+/// One repeating ramp for all the rounded controls. Only the UVs move each frame.
+pub fn accent_fill(painter: &egui::Painter, rect: Rect, radius: impl Into<egui::CornerRadius>, strength: f32) {
+    if strength <= 0.0 || !painter.is_visible() || !painter.clip_rect().intersects(rect) {
+        return;
+    }
+    let ctx = painter.ctx();
+    let id = Id::new("lore accent");
+    let texture = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let pixels = (0..256).map(|n| accent((n as f32 + 0.5) / 256.0)).collect();
+        let image = egui::ColorImage { size: [256, 1], pixels };
+        let made = ctx.load_texture("lore accent", image, egui::TextureOptions::LINEAR_REPEAT);
+        ctx.data_mut(|d| d.insert_temp(id, made.clone()));
+        made
+    });
+    let uv = Rect::from_min_size(pos2(phase(ctx), 0.0), vec2(0.55, 1.0));
+    painter.add(egui::epaint::RectShape::filled(rect, radius, Color32::WHITE.gamma_multiply(strength)).with_texture(texture.id(), uv));
+}
+
+/// Colour the laid-out glyphs, preserving kerning, wrapping and fallback fonts.
+pub fn accent_text(ctx: &egui::Context, mut text: Arc<egui::Galley>) -> Arc<egui::Galley> {
+    let start = phase(ctx);
+    let width = text.size().x.max(1.0);
+    for row in &mut Arc::make_mut(&mut text).rows {
+        for vertex in &mut row.visuals.mesh.vertices {
+            vertex.color = accent(start + 0.55 * vertex.pos.x / width);
+        }
+    }
+    text
 }
 
 /// The outline a widget wears while the keyboard is on it.
@@ -187,11 +310,20 @@ pub fn button_at(ui: &Ui, rect: Rect, id: Id, icon: Option<Icon>, text: &str, ki
     let (hover, press) = feel(ui, &response);
     let (fill, ink) = match kind {
         Kind::Plain => (RAISED.lerp_to_gamma(RAISED_LIT, hover), INK),
-        Kind::Primary => (PAPER.lerp_to_gamma(PAPER_LIT, hover), GROUND),
+        Kind::Primary => (Color32::TRANSPARENT, GROUND),
         Kind::Quiet => (RAISED.gamma_multiply(hover), MUTED.lerp_to_gamma(INK, hover)),
     };
     let rect = rect.shrink(1.5 * press);
-    ui.painter().rect_filled(rect, 9.0, fill);
+    if kind == Kind::Primary {
+        if hover > 0.0 {
+            dock_glow(ui.painter(), rect, 0.52 * hover);
+        }
+        accent_fill(ui.painter(), rect, 9.0, 1.0);
+        ui.painter().rect_filled(rect, 9.0, INK.gamma_multiply(0.18 * hover));
+    } else {
+        ui.painter().rect_filled(rect, 9.0, fill);
+        accent_fill(ui.painter(), rect, 9.0, 0.12 * hover);
+    }
     ring(ui, rect, 9.0, &response);
     labelled(ui, rect, icon, text, 15.0, ink);
     response
@@ -217,8 +349,8 @@ pub fn chip(ui: &mut Ui, icon: Option<Icon>, text: &str, chosen: bool) -> Respon
     let (hover, press) = feel(ui, &response);
     let on = glide(ui.ctx(), id.with("chosen"), f32::from(chosen), f32::from(chosen));
     let rect = rect.shrink(1.5 * press);
-    let fill = RAISED.gamma_multiply(hover).lerp_to_gamma(PAPER, on);
-    ui.painter().rect(rect, 15.0, fill, Stroke::new(1.0_f32, LINE.lerp_to_gamma(PAPER, on)), StrokeKind::Inside);
+    ui.painter().rect(rect, 15.0, RAISED.gamma_multiply(hover), Stroke::new(1.0_f32, LINE), StrokeKind::Inside);
+    accent_fill(ui.painter(), rect, 15.0, on);
     ring(ui, rect, 15.0, &response);
     labelled(ui, rect, icon, text, 14.0, MUTED.lerp_to_gamma(INK, hover).lerp_to_gamma(GROUND, on));
     response
@@ -229,6 +361,7 @@ pub enum Icon {
     Rows,
     Grid,
     Sliders,
+    Info,
     Close,
     Check,
     Search,
@@ -247,8 +380,6 @@ pub enum Icon {
     Left,
     /// A dot: record.
     Record,
-    /// A window with a strip down its left side: show or hide the sidebar.
-    Panel,
     /// A pencil: change it.
     Edit,
     /// An arrow down into a tray: how often it has been added.
@@ -260,6 +391,8 @@ pub enum Icon {
     /// A drawing pin: keep it at the top of the list. Filled in once it is pinned.
     Pin,
     Pinned,
+    /// Three dots: the things done to a macro now and then, behind one button.
+    More,
 }
 
 /// Draws an icon about 13 points across, centred on `at`, all in one stroke weight. `drawn` 0 to 1 is how much
@@ -272,6 +405,11 @@ pub fn paint_icon(ui: &Ui, at: Pos2, icon: Icon, ink: Color32, drawn: f32) {
     };
     match icon {
         Icon::Rows => [-4.5, 0.0, 4.5].into_iter().for_each(|y| line((-6.0, y), (6.0, y))),
+        Icon::More => {
+            for x in [-4.5, 0.0, 4.5] {
+                painter.circle_filled(at + vec2(x, 0.0), 1.4, ink);
+            }
+        }
         Icon::Grid => {
             for (x, y) in [(-3.75, -3.75), (3.75, -3.75), (-3.75, 3.75), (3.75, 3.75)] {
                 painter.rect_stroke(Rect::from_center_size(at + vec2(x, y), Vec2::splat(5.0)), 1.5, stroke, StrokeKind::Middle);
@@ -282,6 +420,11 @@ pub fn paint_icon(ui: &Ui, at: Pos2, icon: Icon, ink: Color32, drawn: f32) {
                 line((-6.0, y), (6.0, y));
                 painter.circle_filled(at + vec2(knob, y), 2.6, ink);
             }
+        }
+        Icon::Info => {
+            painter.circle_stroke(at, 6.5, stroke);
+            painter.circle_filled(at + vec2(0.0, -2.7), 0.9, ink);
+            line((0.0, 0.0), (0.0, 3.2));
         }
         Icon::Close => {
             line((-4.0, -4.0), (4.0, 4.0));
@@ -377,10 +520,6 @@ pub fn paint_icon(ui: &Ui, at: Pos2, icon: Icon, ink: Color32, drawn: f32) {
             line((2.8, -5.2), (5.2, -2.8));
             line((1.0, -3.4), (3.4, -1.0));
         }
-        Icon::Panel => {
-            painter.rect_stroke(Rect::from_center_size(at, vec2(13.0, 11.0)), 2.0, stroke, StrokeKind::Middle);
-            line((-2.0, -5.5), (-2.0, 5.5));
-        }
         Icon::Lock => {
             painter.rect_stroke(Rect::from_center_size(at + vec2(0.0, 2.3), vec2(10.0, 7.5)), 1.5, stroke, StrokeKind::Middle);
             let shackle = (0..=6).map(|n| at + vec2(0.0, -1.5) - egui::Vec2::angled((n as f32 * 30.0).to_radians()) * 3.2).collect();
@@ -419,15 +558,6 @@ pub fn icon_button_at(ui: &Ui, rect: Rect, id: Id, icon: Icon, label: &str) -> R
 
 /// A switch. It reports a change the way a checkbox does.
 pub fn toggle_at(ui: &Ui, rect: Rect, id: Id, on: &mut bool, label: &str) -> Response {
-    switch(ui, rect, id, on, label, false)
-}
-
-/// A switch whose track, while it is on, is in the drifting colours of Lore's mark.
-pub fn mark_toggle_at(ui: &Ui, rect: Rect, id: Id, on: &mut bool, label: &str) -> Response {
-    switch(ui, rect, id, on, label, true)
-}
-
-fn switch(ui: &Ui, rect: Rect, id: Id, on: &mut bool, label: &str, coloured: bool) -> Response {
     let mut response = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
     if response.clicked() {
         *on = !*on;
@@ -435,32 +565,19 @@ fn switch(ui: &Ui, rect: Rect, id: Id, on: &mut bool, label: &str, coloured: boo
     }
     response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *on, label));
     let (hover, press) = feel(ui, &response);
-    let how_on = glide(ui.ctx(), id.with("on"), f32::from(*on), f32::from(*on));
+    let how_on = slide(ui.ctx(), id.with("on"), f32::from(*on), f32::from(*on));
     let radius = rect.height() / 2.0;
     let off = LINE.lerp_to_gamma(RAISED_LIT, hover);
-    if coloured && how_on > 0.0 {
-        // A shape is filled with one colour, so the track is drawn in thin upright strips, each in its own.
-        const STRIP: f32 = 2.0;
-        let t = if calm() { 0.0 } else { ui.input(|i| i.time) as f32 };
-        // A point more all round, so the soft edge of the track is not cut off.
-        let (room, mut x) = (rect.expand(1.0), rect.left() - 1.0);
-        while x < room.right() {
-            let strip = Rect::from_min_max(pos2(x, room.top()), pos2((x + STRIP).min(room.right()), room.bottom()));
-            let colour = mark_colour((x - rect.left()) / rect.width(), 0.5, t);
-            ui.painter().with_clip_rect(strip.intersect(ui.clip_rect())).rect_filled(rect, radius, off.lerp_to_gamma(colour, how_on));
-            x += STRIP;
-        }
-    } else {
-        ui.painter().rect_filled(rect, radius, off.lerp_to_gamma(PAPER, how_on));
-    }
+    ui.painter().rect_filled(rect, radius, off);
+    accent_fill(ui.painter(), rect, radius, how_on);
     ring(ui, rect, radius, &response);
-    // The knob spreads toward the middle while it is held, as if under a thumb.
-    let (x, half, spread) = (egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on), radius - 3.5, 5.0 * press);
+    // Stretch during the slide, then pull back into a circle.
+    let spread = 5.0 * press + 24.0 * how_on * (1.0 - how_on);
+    let (x, half) = (egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on), radius - 3.5);
     let knob = Rect::from_min_max(
         pos2(x - half - spread * how_on, rect.center().y - half),
         pos2(x + half + spread * (1.0 - how_on), rect.center().y + half),
     );
-    // White on the dark track while it is off, black on the white or coloured one while it is on.
     ui.painter().rect_filled(knob, half, INK.lerp_to_gamma(GROUND, how_on));
     response
 }
@@ -477,15 +594,13 @@ pub fn key_width(ui: &Ui, text: &str) -> f32 {
 fn paint_key(painter: &egui::Painter, rect: Rect, text: &str, down: f32, lit: f32) {
     painter.rect_filled(rect, 6.0, Color32::BLACK);
     let cap = Rect::from_min_max(rect.min + vec2(0.0, 2.0 * down), rect.max - vec2(0.0, 2.0 * (1.0 - down)));
-    painter.rect_filled(cap, 6.0, RAISED_LIT.lerp_to_gamma(PAPER, lit));
-    // The letters turn black once the cap is more white than grey.
+    painter.rect_filled(cap, 6.0, RAISED_LIT);
+    accent_fill(painter, cap, 6.0, lit);
     painter.text(cap.center(), Align2::CENTER_CENTER, text, FontId::proportional(KEY_TEXT), if lit > 0.5 { GROUND } else { INK });
 }
 
-/// A key on the picture of the keyboard, standing `tall` points off the board: its sides show under the cap, and
-/// a soft shadow under those. `down` 0 to 1 sinks it, `lit` whitens it and `hover` lifts its grey a little. A lit
-/// cap with a `glow` under it takes the light on its sides. Returns the cap's top, and the ink for what is
-/// written on it.
+/// Extrude a key from its socket, catching light on the bevel and on the exposed front wall.
+/// `down` sinks the cap back into the socket. Returns the face for the legend and its ink.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_cap(
     painter: &egui::Painter,
@@ -495,19 +610,26 @@ pub fn paint_cap(
     down: f32,
     lit: f32,
     hover: f32,
-    glow: Option<Color32>,
+    glow: Color32,
 ) -> (Rect, Color32) {
-    let face = RAISED.lerp_to_gamma(RAISED_LIT, hover).lerp_to_gamma(PAPER, lit);
-    let shadow = egui::epaint::Shadow { offset: [0, 3], blur: 6, spread: 0, color: Color32::from_black_alpha(110) };
+    let face = Color32::from_rgb(43, 43, 49).lerp_to_gamma(Color32::from_rgb(78, 73, 96), hover);
+    let shadow = egui::epaint::Shadow { offset: [0, 3], blur: 6, spread: 0, color: Color32::from_black_alpha(145) };
     painter.add(shadow.as_shape(rect, round));
-    // The sides are the cap's own colour in shade, or the colour of the light coming up from under it.
-    let shade = face.lerp_to_gamma(Color32::BLACK, 0.5);
-    painter.rect_filled(rect, round, glow.map_or(shade, |glow| shade.lerp_to_gamma(glow, 0.6 * lit)));
+    let shade = face.lerp_to_gamma(Color32::BLACK, 0.55).lerp_to_gamma(glow, 0.65 * lit.max(hover));
     let cap = Rect::from_min_max(rect.min + vec2(0.0, tall * down), rect.max - vec2(0.0, tall * (1.0 - down)));
-    painter.rect_filled(cap, round, face);
-    // Light catches its top edge.
-    let inset = f32::from(round.nw.max(round.ne)) * 0.8;
-    painter.hline(cap.x_range().shrink(inset), cap.top() + 0.5, Stroke::new(1.0_f32, Color32::from_white_alpha(22)));
+    painter.rect_filled(rect.with_min_y(cap.top()), round, shade);
+    if tall * (1.0 - down) > 4.5 {
+        let lip = rect.with_min_y(cap.center().y).with_max_y(rect.bottom() - 2.0);
+        painter.rect_filled(lip, round, shade.lerp_to_gamma(GROUND, 0.42));
+    }
+    let edge = face.lerp_to_gamma(Color32::WHITE, 0.14 + 0.22 * hover);
+    painter.rect_filled(cap, round, edge);
+    let inset = (cap.height() * 0.05).clamp(0.75, 1.25);
+    let top = cap.shrink2(vec2(inset, 0.0)).with_min_y(cap.top() + 1.0);
+    painter.rect_filled(top, round, face);
+    accent_fill(painter, top, round, lit);
+    let inset = f32::from(round.sw).min(top.width() * 0.4);
+    painter.hline(top.x_range().shrink(inset), top.bottom() - 0.5, Stroke::new(1.0_f32, Color32::from_black_alpha(40)));
     (cap, if lit > 0.5 { GROUND } else { MUTED.lerp_to_gamma(INK, hover) })
 }
 
@@ -544,32 +666,49 @@ pub fn hover_time(ui: &Ui, id: Id, hovered: bool) -> Option<f32> {
     }
 }
 
-/// How far apart the marks in the background pattern sit, in points: two to a cell, staggered.
+/// How far apart the background marks sit, in points: two to a cell, staggered.
 const TILE: f32 = 150.0;
 /// Cells along each side of the texture before the pattern repeats: wide enough that which marks are in colour
 /// does not show a grid.
 const CELLS: usize = 4;
+const SPAN: f32 = TILE * CELLS as f32;
 
-/// The faint pattern of marks behind every page, drifting down and to the right, some in the mark's own colours
-/// and the rest in white. It is laid out in window coordinates, so it does not jump as the sidebar opens and
-/// closes. One texture that repeats does the whole page, which costs a frame next to nothing.
-pub fn paint_monogram(ui: &Ui, t: f32) {
-    ui.painter().add(monogram(ui.ctx(), ui.clip_rect(), 0.into(), t, 1.0));
+/// Change course on navigation without resetting the pattern's position.
+#[derive(Default)]
+pub struct MonogramDrift {
+    course: usize,
+    offset: Vec2,
 }
 
-/// That pattern over `rect`, as a shape to paint, with its marks at `scale` times the size they are behind the
-/// page.
-pub fn monogram(ctx: &egui::Context, rect: Rect, round: egui::CornerRadius, t: f32, scale: f32) -> egui::Shape {
+impl MonogramDrift {
+    // Points per second. Diagonals travel at roughly the same speed as vertical passes.
+    const COURSES: [Vec2; 7] = [Vec2::ZERO, vec2(7.0, 7.0), vec2(-7.0, 7.0), vec2(7.0, -7.0), vec2(-7.0, -7.0), vec2(0.0, 10.0), vec2(0.0, -10.0)];
+
+    pub fn next_page(&mut self) {
+        let count = Self::COURSES.len();
+        let roll = RandomState::new().hash_one(0_u8) as usize;
+        self.course = (self.course + 1 + roll % (count - 1)) % count;
+    }
+
+    pub fn advance(&mut self, dt: f32) -> Vec2 {
+        // Wrap by the entire texture, not one cell: the coloured marks vary between cells.
+        self.offset += Self::COURSES[self.course] * dt.min(0.125);
+        self.offset.x %= SPAN;
+        self.offset.y %= SPAN;
+        self.offset
+    }
+}
+
+/// One continuous texture, independent of the scrolling cards and their contents.
+pub fn monogram(ctx: &egui::Context, rect: Rect, offset: Vec2) -> egui::Shape {
     let id = Id::new("monogram");
     let texture = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
         let made = ctx.load_texture("monogram", monogram_tile(), egui::TextureOptions::LINEAR_REPEAT);
         ctx.data_mut(|d| d.insert_temp(id, made.clone()));
         made
     });
-    let drift = if calm() { Vec2::ZERO } else { vec2(9.0, 5.0) * t };
-    let span = TILE * CELLS as f32 * scale;
-    let uv = Rect::from_min_max(((rect.min.to_vec2() - drift) / span).to_pos2(), ((rect.max.to_vec2() - drift) / span).to_pos2());
-    egui::epaint::RectShape::filled(rect, round, Color32::WHITE).with_texture(texture.id(), uv).into()
+    let uv = Rect::from_min_max((rect.min - offset) / SPAN, (rect.max - offset) / SPAN);
+    egui::epaint::RectShape::filled(rect, 0, Color32::WHITE.gamma_multiply(0.26)).with_texture(texture.id(), uv).into()
 }
 
 /// The pattern's texture, at one and a half times the size it is shown, already as faint as it is drawn. About
@@ -585,7 +724,7 @@ fn monogram_tile() -> egui::ColorImage {
         let (left, top) = ((column as f32 + at) * cell - mark / 2.0, (row as f32 + at) * cell - mark / 2.0);
         // Knuth's multiplicative hash: a spread that looks random without a random number crate.
         let coloured = (k as u32).wrapping_mul(2_654_435_761) >> 29 < 3;
-        for bar in logo::bars(13) {
+        for bar in logo::bars(13, logo::BROKEN) {
             let (x0, x1) = ((left + bar.x0 * mark).round() as usize, (left + bar.x1 * mark).round() as usize);
             let (y0, y1) = ((top + bar.y0 * mark).round() as usize, (top + bar.y1 * mark).round() as usize);
             for y in y0..y1.min(n) {
@@ -593,9 +732,9 @@ fn monogram_tile() -> egui::ColorImage {
                     pixels[y * n + x] = if coloured {
                         let [r, g, b] = logo::color((x as f32 - left) / mark, (y as f32 - top) / mark, 0.0);
                         // Stronger than the white ones, as purple on near black is the dimmer of the two.
-                        Color32::from_rgba_unmultiplied((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 11)
+                        Color32::from_rgba_unmultiplied((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 16)
                     } else {
-                        Color32::from_white_alpha(4)
+                        Color32::from_white_alpha(7)
                     };
                 }
             }
@@ -669,20 +808,44 @@ pub fn paint_steps(ui: &Ui, rect: Rect, steps: &[Step], playing: Option<f32>, op
     }
 }
 
-/// cubic-bezier(.86, 0, .14, 1) at `p`. The point on the curve whose x is `p` is found by halving; its y is the
+/// cubic-bezier(x1, y1, x2, y2) at `p`. The point on the curve whose x is `p` is found by halving; its y is the
 /// answer.
-fn ease(p: f32) -> f32 {
+pub(crate) fn bezier([x1, y1, x2, y2]: [f32; 4], p: f32) -> f32 {
     let curve = |a: f32, b: f32, s: f32| 3.0 * a * s * (1.0 - s).powi(2) + 3.0 * b * s * s * (1.0 - s) + s.powi(3);
     let (mut low, mut high) = (0.0, 1.0);
     for _ in 0..24 {
         let mid = (low + high) / 2.0;
-        if curve(EASE[0], EASE[2], mid) < p {
+        if curve(x1, x2, mid) < p {
             low = mid;
         } else {
             high = mid;
         }
     }
-    curve(EASE[1], EASE[3], (low + high) / 2.0)
+    curve(y1, y2, (low + high) / 2.0)
+}
+
+/// The intro's curve at `p`.
+fn ease(p: f32) -> f32 {
+    bezier(EASE, p)
+}
+
+/// How open the cracks are `since` seconds after the mark lands, read off `CRACK`.
+fn crack(since: f32) -> f32 {
+    let Some(next) = CRACK.iter().position(|key| key.0 > since) else { return 1.0 };
+    let Some(before) = next.checked_sub(1) else { return CRACK[0].1 };
+    let ((from, was, _), (to, open, curve)) = (CRACK[before], CRACK[next]);
+    was + (open - was) * bezier(curve, (since - from) / (to - from))
+}
+
+/// How open each piece's crack is `since` seconds after the mark landed. With `again` it is the mark in the app,
+/// which mends at the end of every `MEND.0` seconds and then breaks as it first did.
+fn cracks(since: f32, again: bool) -> [f32; 4] {
+    if calm() {
+        return logo::BROKEN;
+    }
+    let since = if again && since > 0.0 { since % MEND.0 } else { since };
+    let mending = (since - (MEND.0 - MEND.1)) / MEND.1;
+    LATE.map(|late| if again && mending > 0.0 { 1.0 - ease(mending) } else { crack(since - late) })
 }
 
 /// How far through its trip a piece is `u` seconds into the intro, and how fast it is going on the sample's
@@ -693,16 +856,19 @@ fn flight(u: f32) -> (f32, f32) {
     (ease(p), speed.clamp(0.0, 1.0))
 }
 
-/// Paints the mark into `rect`, `t` seconds into its gradient. With `intro` (seconds into the intro) the pieces
-/// are on their way in from the sides: each stretches with its speed, smears along its path as a camera would
-/// record it, and trails speed lines and four ghosts. They stop where the cracks leave them, so the mark comes
-/// together broken.
-pub fn paint_mark(painter: &egui::Painter, rect: Rect, t: f32, alpha: f32, intro: Option<f32>) {
+/// `t` is local to the current intro, or the app clock for the small, periodically mending marks.
+pub fn paint_mark(painter: &egui::Painter, rect: Rect, t: f32, alpha: f32, intro: Option<LogoIntro>) {
     let px = painter.ctx().pixels_per_point();
     let snap = |v: f32| (v * px).round() / px;
     // A small mark gets fewer, thicker lines, so each is still a pixel or two tall.
     let rows = if rect.height() < 80.0 { 13 } else { 26 };
-    let bars = logo::bars(rows);
+    let style = intro.map(|i| i.style);
+    let open = match intro {
+        Some(i) if i.style == IntroStyle::V1 => logo::BROKEN,
+        Some(i) => cracks(t - i.landing(), false),
+        None => cracks(t - MOVE.1, true),
+    };
+    let bars = logo::bars(rows, open);
     let place = |x: f32, y: f32| pos2(rect.left() + x * rect.width(), rect.top() + y * rect.height());
     let colour = |x: f32, y: f32, strength: f32| {
         let [r, g, b] = logo::color(x, y, t).map(|c| (c * 255.0) as u8);
@@ -711,21 +877,26 @@ pub fn paint_mark(painter: &egui::Painter, rect: Rect, t: f32, alpha: f32, intro
     let boxes: [Rect; 4] = std::array::from_fn(|piece| {
         bars.iter().filter(|b| b.piece == piece).fold(Rect::NOTHING, |all, b| all.union(Rect::from_min_max(place(b.x0, b.y0), place(b.x1, b.y1))))
     });
-    let u = intro.unwrap_or(MOVE.1);
-    let speed = flight(u).1;
+    let origins = intro.map_or([Vec2::ZERO; 4], |i| i.origins(painter.clip_rect().size()));
+    let motion = |lag: f32| flight(intro.map_or(MOVE.1, |i| i.flight_time(t - lag)));
+    let speed = motion(0.0).1;
     // How far each piece was from its place `lag` seconds ago.
-    let away = |lag: f32| FROM.map(|side| side * TRAVEL * (1.0 - flight(u - lag).0));
+    let away = |lag: f32| {
+        let distance = 1.0 - motion(lag).0;
+        intro.map_or([Vec2::ZERO; 4], |i| i.shifts(origins, distance))
+    };
     let here = away(0.0);
 
-    // Three speed lines behind each piece, as long as the sample's and as thick as the mark's own lines.
+    // Beads follow the same curved flight path as the larger fragments.
     if speed > 0.05 {
-        for (piece, area) in boxes.iter().enumerate() {
-            let back = area.center().x + here[piece] + FROM[piece] * area.width() / 2.0;
-            let at = (area.center() - rect.min) / rect.size();
-            for (dy, length) in [(-20.0 / 31.0, 1.0), (0.0, 1.25), (20.0 / 31.0, 0.8)] {
-                let y = snap(area.center().y + dy * area.height() / 2.0);
-                let ends = [pos2(back, y), pos2(back + FROM[piece] * 150.0 * speed * length, y)];
-                painter.line_segment(ends, Stroke::new(rect.height() / rows as f32 * 0.64, colour(at.x, at.y, 0.9 * speed)));
+        for n in 1..=12 {
+            let shifts = away(n as f32 * 0.011);
+            for (piece, area) in boxes.iter().enumerate() {
+                let at = (area.center() - rect.min) / rect.size();
+                let seed = n * 4 + piece as u32;
+                let scatter = vec2(roll(seed) - 0.5, roll(seed + 64) - 0.5) * rect.height() * 0.32;
+                let fade = 1.0 - n as f32 / 14.0;
+                painter.circle_filled(area.center() + shifts[piece] + scatter, rect.height() * 0.014 * fade, colour(at.x, at.y, speed * fade));
             }
         }
     }
@@ -733,8 +904,9 @@ pub fn paint_mark(painter: &egui::Painter, rect: Rect, t: f32, alpha: f32, intro
     // (seconds behind, grown by, strength, a ghost), back to front.
     let mut layers: Vec<(f32, f32, f32, bool)> = Vec::new();
     if intro.is_some() {
-        // The sample's ghosts: four copies 0.035 s apart, the nearest the strongest.
-        layers.extend((1..=4).rev().map(|g| (g as f32 * 0.035, 0.0, 0.16 * (5 - g) as f32 / 4.0 + 0.06, true)));
+        // Echo spaces the impressions further apart so they remain visible after the collision.
+        let (copies, gap, gain) = if style == Some(IntroStyle::Echo) { (7, 0.055, 0.38) } else { (4, 0.035, 0.16) };
+        layers.extend((1..=copies).rev().map(|g| (g as f32 * gap, 0.0, gain * (copies + 1 - g) as f32 / copies as f32 + 0.06, true)));
         // A faint glow, which is the same bars larger.
         layers.extend([(0.0, 5.0, 0.05, false), (0.0, 2.5, 0.09, false)]);
     }
@@ -749,17 +921,27 @@ pub fn paint_mark(painter: &egui::Painter, rect: Rect, t: f32, alpha: f32, intro
     let mut mesh = egui::Mesh::default();
     for (lag, grow, strength, ghost) in layers {
         // The mark stretches with its speed, up to half as wide again and a fifth flatter. Its ghosts do not.
-        let (wide, flat) = if ghost { (1.0, 1.0) } else { (1.0 + 0.5 * speed, 1.0 - 0.2 * speed) };
+        let (wide, flat) = if ghost {
+            (1.0, 1.0)
+        } else if style == Some(IntroStyle::Cascade) {
+            (1.0 - 0.2 * speed, 1.0 + 0.5 * speed)
+        } else {
+            (1.0 + 0.5 * speed, 1.0 - 0.2 * speed)
+        };
         let shifts = away(lag);
         for bar in &bars {
-            let shift = shifts[bar.piece];
+            let mut shift = shifts[bar.piece];
             // A ghost shows only once it is more than 3 points behind.
-            if ghost && (shift - here[bar.piece]).abs() <= 3.0 {
+            if ghost && (shift - here[bar.piece]).length_sq() <= 9.0 {
                 continue;
             }
+            // Send alternating scanlines in from opposite sides, keeping each row's gradient intact.
+            if style == Some(IntroStyle::Scanline) && (bar.y0 * rows as f32).round() as usize % 2 == 1 {
+                shift.x = -shift.x;
+            }
             let (centre, from, to) = (boxes[bar.piece].center(), place(bar.x0, bar.y0), place(bar.x1, bar.y1));
-            let (x0, x1) = (centre.x + (from.x - centre.x) * wide + shift - grow, centre.x + (to.x - centre.x) * wide + shift + grow);
-            let y0 = snap(centre.y + (from.y - centre.y) * flat) - grow;
+            let (x0, x1) = (centre.x + (from.x - centre.x) * wide + shift.x - grow, centre.x + (to.x - centre.x) * wide + shift.x + grow);
+            let y0 = snap(centre.y + (from.y - centre.y) * flat + shift.y) - grow;
             let y1 = y0 + snap((to.y - from.y) * flat).max(1.0 / px) + grow * 2.0;
             let i = mesh.vertices.len() as u32;
             for (x, y, at) in [(x0, y0, bar.x0), (x1, y0, bar.x1), (x1, y1, bar.x1), (x0, y1, bar.x0)] {
@@ -791,12 +973,182 @@ pub fn paint_name(painter: &egui::Painter, at: Pos2, anchor: Align2, size: f32, 
     } else {
         (FontId::proportional(size), 0.0)
     };
-    let name = painter.layout_no_wrap("Lore".to_owned(), font, ink);
+    let name = painter.layout_no_wrap("Lore".to_owned(), font, INK);
     let corner = anchor.anchor_size(at, name.size()).min;
     if glitching {
         painter.galley_with_override_text_color(corner - vec2(jump * 1.6, 0.0), name.clone(), VIOLET.gamma_multiply(ink.a() as f32 / 255.0 * 0.7));
     }
-    painter.galley(corner + vec2(jump, 0.0), name, ink);
+    let mut main = painter.clone();
+    main.multiply_opacity(ink.a() as f32 / 255.0);
+    main.galley(corner + vec2(jump, 0.0), accent_text(painter.ctx(), name), ink);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntroStyle {
+    V1,
+    Fracture,
+    Scanline,
+    Echo,
+    Crossfire,
+    Vortex,
+    Cascade,
+    Tidal,
+}
+
+impl IntroStyle {
+    const ALL: [Self; 8] = [Self::V1, Self::Fracture, Self::Scanline, Self::Echo, Self::Crossfire, Self::Vortex, Self::Cascade, Self::Tidal];
+
+    fn choose(previous: Option<Self>, roll: usize) -> Self {
+        match previous {
+            None => Self::ALL[roll % Self::ALL.len()],
+            Some(last) => Self::ALL[(last as usize + 1 + roll % (Self::ALL.len() - 1)) % Self::ALL.len()],
+        }
+    }
+}
+
+/// Pick the choreography once. Trails, impact fragments and every repaint use the same seed.
+#[derive(Clone, Copy)]
+pub struct LogoIntro {
+    style: IntroStyle,
+    seed: u32,
+}
+
+impl LogoIntro {
+    pub fn pick(previous: Option<Self>) -> Self {
+        let random = RandomState::new().hash_one(0_u8);
+        let style = IntroStyle::choose(previous.map(|i| i.style), random as usize);
+        Self { style, seed: (random >> 32) as u32 }
+    }
+
+    /// Captures stay reproducible even though the live app rotates through the intros.
+    pub fn for_shot() -> Self {
+        let style = match std::env::var("LORE_INTRO").as_deref() {
+            Ok("fracture") => IntroStyle::Fracture,
+            Ok("scanline") => IntroStyle::Scanline,
+            Ok("echo") => IntroStyle::Echo,
+            Ok("crossfire") => IntroStyle::Crossfire,
+            Ok("vortex") => IntroStyle::Vortex,
+            Ok("cascade") => IntroStyle::Cascade,
+            Ok("tidal") => IntroStyle::Tidal,
+            _ => IntroStyle::V1,
+        };
+        Self { style, seed: 42 }
+    }
+
+    fn landing(self) -> f32 {
+        if self.style == IntroStyle::V1 { MOVE.1 } else { MOVE.1 - 0.2 - roll(self.seed) * 0.2 }
+    }
+
+    // Compress only the flight. The crack keyframes and wordmark still play at their original speed.
+    fn flight_time(self, t: f32) -> f32 {
+        if self.style == IntroStyle::V1 {
+            return t;
+        }
+        MOVE.0 + (t - MOVE.0) * (MOVE.1 - MOVE.0) / (self.landing() - MOVE.0)
+    }
+
+    fn origins(self, room: Vec2) -> [Vec2; 4] {
+        if self.style == IntroStyle::V1 {
+            return FROM.map(|side| vec2(side * TRAVEL, 0.0));
+        }
+        let mirror = if self.seed & 1 == 0 { 1.0 } else { -1.0 };
+        std::array::from_fn(|piece| {
+            let variation = roll(self.seed ^ (piece as u32 + 1));
+            let x = FROM[piece] * (0.64 + 0.36 * variation) * (room.x * 0.46).min(TRAVEL * 1.3);
+            if self.style == IntroStyle::Cascade {
+                return vec2(x * 0.12, -room.y * (0.46 + 0.18 * variation)) * mirror;
+            }
+            if self.style == IntroStyle::Vortex {
+                let angle = (piece as f32 + roll(self.seed)) * std::f32::consts::FRAC_PI_2;
+                return Vec2::angled(angle) * room.min_elem() * 0.42;
+            }
+            let y = match self.style {
+                IntroStyle::Crossfire => [-1.0, 1.0, 1.0, -1.0][piece] * (0.28 + variation * 0.15),
+                IntroStyle::Echo => FROM[piece] * 0.14,
+                _ => 0.0,
+            };
+            vec2(x * mirror, y * room.y * mirror)
+        })
+    }
+
+    fn shifts(self, origins: [Vec2; 4], remaining: f32) -> [Vec2; 4] {
+        use std::f32::consts::{PI, TAU};
+        let mirror = if self.seed & 1 == 0 { 1.0 } else { -1.0 };
+        std::array::from_fn(|piece| {
+            let start = origins[piece];
+            match self.style {
+                IntroStyle::Vortex => {
+                    let angle = (1.0 - remaining) * PI * 1.25 * mirror;
+                    let (s, c) = angle.sin_cos();
+                    vec2(start.x * c - start.y * s, start.x * s + start.y * c) * remaining
+                }
+                IntroStyle::Cascade => start * remaining.powf(0.7 + piece as f32 * 0.45),
+                IntroStyle::Tidal => {
+                    let wave = (TAU * remaining).sin() * start.x * 0.38;
+                    start * remaining + vec2(0.0, if piece < 2 { wave } else { -wave })
+                }
+                _ => start * remaining,
+            }
+        })
+    }
+
+    // A pressure wave and two depths of glowing embers erupt from the three cracks.
+    fn impact(self, painter: &egui::Painter, mark: Rect, since: f32, alpha: f32) {
+        let age = since - CRACK[1].0;
+        if !(0.0..CRACK[4].0).contains(&age) {
+            return;
+        }
+        let seams = [(0.46, 0.25), (0.84, 0.20), (0.65, 0.62)];
+        let size = mark.height();
+        let wave = ease_out(age / 0.42);
+        let ring = mark_colour(0.22, 0.04, since).gamma_multiply(alpha * 0.44 * (1.0 - wave));
+        painter.circle_stroke(mark.center(), size * (0.14 + 0.96 * wave), Stroke::new(1.0 + 4.0 * (1.0 - wave), ring));
+        for n in 0..108_u32 {
+            let seed = self.seed.wrapping_add(n * 5 + 16);
+            let (x, y) = seams[n as usize % seams.len()];
+            let start = mark.min + vec2(x, y) * mark.size();
+            let near = n % 4 == 0;
+            let progress = (age - roll(seed) * 0.06) / (0.4 + roll(seed.wrapping_add(1)) * 0.26);
+            if !(0.0..1.0).contains(&progress) {
+                continue;
+            }
+            let angle = std::f32::consts::TAU * (n as f32 + roll(seed.wrapping_add(2))) / 108.0;
+            let distance = 0.44 + roll(seed.wrapping_add(3)) * if near { 1.35 } else { 0.93 };
+            let mut tip = start + Vec2::angled(angle) * vec2(1.15, 0.88) * (size * distance * ease_out(progress));
+            tip.y += size * 0.19 * progress * progress;
+            let radius = size * (if near { 0.018 } else { 0.007 } + roll(seed.wrapping_add(4)) * 0.008) * (1.0 - 0.68 * progress);
+            let color = mark_colour(n as f32 / 108.0, y, since);
+            let fade = alpha * (1.0 - progress * progress);
+            painter.circle_filled(tip, radius * 2.3, color.gamma_multiply(0.14 * fade));
+            painter.circle_filled(tip, radius, color.lerp_to_gamma(INK, if near { 0.36 } else { 0.12 }).gamma_multiply(fade));
+        }
+    }
+
+    pub fn paint(self, painter: &egui::Painter, room: Rect, into: f32, alpha: f32, loading: Option<&str>) {
+        if alpha <= 0.0 || !room.is_positive() {
+            return;
+        }
+        let painter = painter.with_clip_rect(room.intersect(painter.clip_rect()));
+        let (height, max, lift) = if loading.is_some() { (0.34, 170.0, 0.30) } else { (0.36, 240.0, 0.16) };
+        let size = (room.height() * height).min(room.width() * 0.48).min(max);
+        let center = room.center() - vec2(0.0, size * lift);
+        let mark = Rect::from_center_size(center, Vec2::splat(size));
+        let since = into - if calm() { 0.3 } else { self.landing() };
+        if calm() {
+            paint_mark(&painter, mark, 3.0, alpha, None);
+        } else {
+            self.impact(&painter, mark, since, alpha);
+            paint_mark(&painter, mark, into, alpha, Some(self));
+        }
+        let name_y = mark.bottom() - size * 0.08;
+        let ink = INK.gamma_multiply(alpha * ((since + 0.15) / 0.2).clamp(0.0, 1.0));
+        paint_name(&painter, pos2(center.x, name_y), Align2::CENTER_TOP, size * 0.26, since, ink);
+        if let Some(label) = loading {
+            let galley = painter.layout(label.to_owned(), FontId::proportional(15.0), MUTED.gamma_multiply(alpha), room.width() * 0.88);
+            let corner = Align2::CENTER_TOP.anchor_size(pos2(center.x, name_y + size * 0.33 + 6.0), galley.size()).min;
+            painter.galley(corner, galley, Color32::PLACEHOLDER);
+        }
+    }
 }
 
 /// True when Windows is set not to show animations ("Animation effects" off). Other systems are not asked.
@@ -820,6 +1172,67 @@ fn reduced_motion() -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn monogram_changes_course_only_on_navigation_and_keeps_its_position() {
+        let mut drift = MonogramDrift::default();
+        assert_eq!(drift.advance(0.1), Vec2::ZERO);
+        for _ in 0..32 {
+            let (last, position) = (drift.course, drift.offset);
+            drift.next_page();
+            assert_ne!(drift.course, last);
+            assert_eq!(drift.advance(0.0), position);
+            let step = MonogramDrift::COURSES[drift.course] * 0.125;
+            assert_eq!(drift.advance(0.125), position + step);
+            assert_eq!(drift.advance(0.125), position + step * 2.0);
+        }
+    }
+
+    #[test]
+    fn monogram_wraps_at_the_full_pattern_in_both_directions() {
+        let mut drift = MonogramDrift { course: 2, offset: vec2(-SPAN + 0.5, SPAN - 0.5) };
+        assert_eq!(drift.advance(0.125), vec2(-0.375, 0.375));
+    }
+
+    #[test]
+    fn the_intro_picker_can_choose_any_style_except_the_last_one() {
+        for (index, last) in IntroStyle::ALL.into_iter().enumerate() {
+            assert_eq!(IntroStyle::choose(None, index), last);
+            let options = (0..IntroStyle::ALL.len() - 1).map(|n| IntroStyle::choose(Some(last), n)).collect::<Vec<_>>();
+            for style in IntroStyle::ALL {
+                assert_eq!(options.contains(&style), style != last);
+            }
+        }
+    }
+
+    #[test]
+    fn v1_keeps_its_flight_and_remixes_land_earlier_without_rerolling() {
+        let room = vec2(780.0, 520.0);
+        for style in IntroStyle::ALL {
+            let intro = LogoIntro { style, seed: 0 };
+            let other = LogoIntro { style, seed: u32::MAX };
+            assert_eq!(intro.origins(room), intro.origins(room));
+            for motion in [intro, other] {
+                let origins = motion.origins(room);
+                let start = motion.shifts(origins, 1.0);
+                let end = motion.shifts(origins, 0.0);
+                for piece in 0..4 {
+                    assert!((start[piece] - origins[piece]).length() < 0.001);
+                    assert_eq!(end[piece], Vec2::ZERO);
+                }
+            }
+            assert!(flight(intro.flight_time(MOVE.0)).0.abs() < 0.001);
+            assert!((flight(intro.flight_time(intro.landing())).0 - 1.0).abs() < 0.001);
+            if style == IntroStyle::V1 {
+                assert_eq!(intro.landing(), MOVE.1);
+                assert_eq!(intro.origins(room), FROM.map(|side| vec2(side * TRAVEL, 0.0)));
+                assert_eq!(intro.origins(room), other.origins(room));
+            } else {
+                assert!(intro.landing() < MOVE.1);
+                assert_ne!(intro.origins(room), other.origins(room));
+            }
+        }
+    }
+
     /// Every text colour against every ground it is used on, at the 4.5:1 that small text needs.
     #[test]
     fn every_ink_reads_on_its_ground() {
@@ -830,18 +1243,23 @@ mod tests {
         let pairs = [
             (INK, GROUND),
             (INK, CARD),
-            (INK, SIDE),
+            (INK, CHROME),
+            (INK, DOCK_ACTIVE),
             (INK, RAISED_LIT),
             (MUTED, GROUND),
             (MUTED, CARD),
-            (MUTED, SIDE),
+            (MUTED, CHROME),
+            (MUTED, DOCK_ACTIVE),
             (MUTED, WELL),
             (MUTED, RAISED),
-            (GROUND, PAPER),
         ];
         for (ink, ground) in pairs {
             let (a, b) = (light(ink).max(light(ground)), light(ink).min(light(ground)));
             assert!((a + 0.05) / (b + 0.05) >= 4.5, "{ink:?} on {ground:?}");
+        }
+        for n in 0..256 {
+            let ink = accent(n as f32 / 256.0);
+            assert!((light(ink) + 0.05) / (light(CHROME) + 0.05) >= 4.5);
         }
     }
 
@@ -850,5 +1268,23 @@ mod tests {
         assert!(ease(0.0).abs() < 0.001 && (ease(1.0) - 1.0).abs() < 0.001);
         assert!(ease(0.25) < 0.05 && (ease(0.5) - 0.5).abs() < 0.01 && ease(0.75) > 0.95);
         assert_eq!(flight(MOVE.1 + 1.0), (1.0, 0.0));
+    }
+
+    #[test]
+    fn the_cracks_are_thrown_wide_and_settle_where_the_pieces_rest() {
+        assert!(CRACK.windows(2).all(|keys| keys[0].0 < keys[1].0));
+        assert_eq!((crack(-1.0), crack(0.03), crack(5.0)), (0.0, 0.0, 1.0));
+        for (at, open, _) in CRACK {
+            assert!((crack(at) - open).abs() < 0.001, "keyframe at {at}s");
+        }
+        let [first, chip, _, right] = cracks(0.18, false);
+        assert!(first > right && right > chip, "the cracks should open at different times");
+        // Wide enough to be seen, and never past the edge of the square (see the test in logo.rs).
+        let widest = (0..100).map(|n| crack(n as f32 / 100.0)).fold(0.0, f32::max);
+        assert!(widest > 1.5 && widest <= 2.0, "{widest}");
+        // In the app it is at rest for most of each turn, and whole at the end of one, where the next crack starts.
+        assert_eq!(cracks(MEND.0 / 2.0, true), logo::BROKEN);
+        assert!(cracks(MEND.0 - 0.001, true).iter().all(|open| *open < 0.01));
+        assert_eq!(cracks(MEND.0 * 3.0 + 0.03, true), [0.0; 4]);
     }
 }

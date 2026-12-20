@@ -5,6 +5,7 @@
 //! through. So the picture is looked for by its shapes, by how its light and dark parts lie, whatever their
 //! colour or brightness: a button is still found lit up, and a flat patch of its colour is not taken for it.
 
+use crate::lang::tr;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
@@ -105,23 +106,24 @@ pub struct Picture {
 impl Picture {
     /// The picture in a step's text.
     pub fn read(text: &str) -> Result<Picture, String> {
-        let png = STANDARD.decode(text).map_err(|_| "its image is not one Lore can read".to_owned())?;
+        let png = STANDARD.decode(text).map_err(|_| tr!("the image is not one Lore can read").to_owned())?;
         Picture::decode(&png)
     }
 
     fn decode(png: &[u8]) -> Result<Picture, String> {
-        let image = image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|_| "its image is not a PNG file Lore can read")?;
+        let image =
+            image::load_from_memory_with_format(png, image::ImageFormat::Png).map_err(|_| tr!("the image is not a PNG file Lore can read"))?;
         Picture::of(image.width() as usize, image.height() as usize, image.into_rgba8().into_raw())
     }
 
     fn of(width: usize, height: usize, rgba: Vec<u8>) -> Result<Picture, String> {
         if width < 4 || height < 4 || width > SIDE || height > SIDE {
-            return Err(format!("its image has to be 4 to {SIDE} pixels each way, and this one is {width} by {height}"));
+            return Err(tr!("the image has to be 4 to {most} pixels each way, and this one is {width} by {height}", most = SIDE, width, height));
         }
         let whole = Shape::of(Grey::of(width, height, &rgba, [0, 1, 2]));
         let n = (width * height) as f64;
         if whole.spread < n * n * FLAT * 4.0 {
-            return Err("its image is too plain to tell from the rest of the screen: snip something with a shape or lettering in it".into());
+            return Err(tr!("the image is too plain to tell from the rest of the screen: snip something with a shape or lettering in it").into());
         }
         // Small enough that going over a whole screen takes a few hundredths of a second, and no smaller, so what
         // is left of it still has a shape.
@@ -195,9 +197,6 @@ pub fn game() -> Option<(Grey, usize, usize)> {
     }
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn GetForegroundWindow() -> isize;
-        fn GetClientRect(window: isize, rect: *mut [i32; 4]) -> i32;
-        fn ClientToScreen(window: isize, point: *mut [i32; 2]) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn GetDC(window: isize) -> isize;
         fn ReleaseDC(window: isize, dc: isize) -> i32;
@@ -213,15 +212,11 @@ pub fn game() -> Option<(Grey, usize, usize)> {
         fn DeleteDC(dc: isize) -> i32;
     }
     const COPY: u32 = 0x00CC_0020;
+    let [x, y, wide, tall] = frame()?;
     unsafe {
-        let window = GetForegroundWindow();
-        let (mut inside, mut corner) = ([0; 4], [0; 2]);
-        if window == 0 || GetClientRect(window, &mut inside) == 0 || ClientToScreen(window, &mut corner) == 0 {
-            return None;
-        }
         // The part of it that is on the main screen.
-        let (left, top) = (corner[0].max(0), corner[1].max(0));
-        let (right, bottom) = ((corner[0] + inside[2]).min(GetSystemMetrics(0)), (corner[1] + inside[3]).min(GetSystemMetrics(1)));
+        let (left, top) = (x.max(0), y.max(0));
+        let (right, bottom) = ((x + wide).min(GetSystemMetrics(0)), (y + tall).min(GetSystemMetrics(1)));
         let (width, height) = (right - left, bottom - top);
         if width <= 0 || height <= 0 {
             return None;
@@ -244,6 +239,34 @@ pub fn game() -> Option<(Grey, usize, usize)> {
 
 #[cfg(not(windows))]
 pub fn game() -> Option<(Grey, usize, usize)> {
+    None
+}
+
+/// Where the inside of `window` is on the screen: its left, top, width and height. None if it has none.
+#[cfg(windows)]
+pub fn inside(window: isize) -> Option<[i32; 4]> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetClientRect(window: isize, rect: *mut [i32; 4]) -> i32;
+        fn ClientToScreen(window: isize, point: *mut [i32; 2]) -> i32;
+    }
+    let (mut inside, mut corner) = ([0; 4], [0; 2]);
+    let known = window != 0 && unsafe { GetClientRect(window, &mut inside) != 0 && ClientToScreen(window, &mut corner) != 0 };
+    (known && inside[2] > 0 && inside[3] > 0).then_some([corner[0], corner[1], inside[2], inside[3]])
+}
+
+/// Where the inside of the window in front is on the screen, which is the game's while a macro runs. None where
+/// Lore cannot tell windows apart.
+pub fn frame() -> Option<[i32; 4]> {
+    #[cfg(windows)]
+    {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetForegroundWindow() -> isize;
+        }
+        inside(unsafe { GetForegroundWindow() })
+    }
+    #[cfg(not(windows))]
     None
 }
 

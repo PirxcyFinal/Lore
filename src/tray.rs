@@ -26,6 +26,7 @@ mod system {
 
 #[cfg(windows)]
 mod system {
+    use crate::lang::tr;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
@@ -216,12 +217,12 @@ mod system {
             flags: 0x1 | 0x2 | 0x4 | if telling { 0x10 } else { 0 },
             message: FROM_ICON,
             icon: picture,
-            tip: put("Lore: macros are still on"),
+            tip: put(tr!("Lore: macros are still on")),
             state: 0,
             state_mask: 0,
-            info: put("Your macros stay on. Click the Lore icon in the system tray to open it again, or right-click it to quit."),
+            info: put(tr!("Your macros stay on. Click the Lore icon in the system tray to open it again, or right-click it to quit.")),
             version: 0,
-            info_title: put("Lore is still running"),
+            info_title: put(tr!("Lore is still running")),
             info_flags: 0x4,
             guid: [0; 4],
             balloon_icon: 0,
@@ -272,7 +273,7 @@ mod system {
 
     /// The menu a right-click on the icon opens.
     fn menu(own: isize) {
-        let (open, quit) = (wide("Open Lore"), wide("Quit Lore"));
+        let (open, quit) = (wide(tr!("Open Lore")), wide(tr!("Quit Lore")));
         let mut at = [0; 2];
         let picked = unsafe {
             let menu = CreatePopupMenu();

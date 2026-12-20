@@ -20,8 +20,12 @@ const STROKES: [(f32, f32, f32, f32); 3] = [(0.11, 0.89, 0.17, 0.33), (0.25, 0.4
 /// reads as one), the foot snapped off the right leg, and a chip off the bar's top corner.
 const SLID: [(f32, f32); 4] = [(0.0, 0.0), (0.02, 0.0), (-0.02, 0.07), (0.04, -0.035)];
 
-/// The mark as `rows` scanlines down the square.
-pub fn bars(rows: usize) -> Vec<Bar> {
+/// Every piece where it rests, for `bars`.
+pub const BROKEN: [f32; 4] = [1.0; 4];
+
+/// The mark as `rows` scanlines down the square, with each piece `open` of the way along its slide: at 0 the
+/// pi is whole, at 1 the piece is where it rests, and past 1 it has been thrown further than that.
+pub fn bars(rows: usize, open: [f32; 4]) -> Vec<Bar> {
     let mut bars = Vec::new();
     let row = 1.0 / rows as f32;
     for r in 0..rows {
@@ -41,7 +45,7 @@ pub fn bars(rows: usize) -> Vec<Bar> {
             let mut from = x0;
             for (n, &piece) in pieces.iter().enumerate() {
                 let to = cuts.get(n).map_or(x1, |cut| cut.clamp(from, x1));
-                let (dx, dy) = SLID[piece];
+                let (dx, dy) = (SLID[piece].0 * open[piece], SLID[piece].1 * open[piece]);
                 // In short lengths, so the gradient can bend along a long bar.
                 let parts = ((to - from) / 0.04).ceil() as usize;
                 for p in 0..parts {
@@ -66,21 +70,13 @@ pub fn color(x: f32, y: f32, t: f32) -> [f32; 3] {
     [0, 1, 2].map(|c| from[c] + (to[c] - from[c]) * f)
 }
 
-/// The app icon as RGBA: the mark on a dark rounded plate.
+/// The app icon as RGBA, transparent between the scanlines and around the mark.
 pub fn icon(size: u32) -> Vec<u8> {
     // Drawn three times the size and averaged down, which is all the smoothing the edges get.
     const FINE: u32 = 3;
-    const PLATE: [f32; 3] = [0.055, 0.043, 0.09];
     let n = size * FINE;
     let mut fine = vec![[0.0f32; 4]; (n * n) as usize];
-    for (i, pixel) in fine.iter_mut().enumerate() {
-        let (x, y) = (((i as u32 % n) as f32 + 0.5) / n as f32, ((i as u32 / n) as f32 + 0.5) / n as f32);
-        let corner = ((x - 0.5).abs() - 0.28).max(0.0).hypot(((y - 0.5).abs() - 0.28).max(0.0));
-        if corner <= 0.22 {
-            *pixel = [PLATE[0], PLATE[1], PLATE[2], 1.0];
-        }
-    }
-    for bar in bars(20) {
+    for bar in bars(20, BROKEN) {
         let px = |v: f32| ((v * n as f32).round() as u32).min(n);
         for y in px(bar.y0)..px(bar.y1) {
             for x in px(bar.x0)..px(bar.x1) {
@@ -95,7 +91,7 @@ pub fn icon(size: u32) -> Vec<u8> {
             let mut sum = [0.0f32; 4];
             for (fy, fx) in (0..FINE).flat_map(|fy| (0..FINE).map(move |fx| (fy, fx))) {
                 let p = fine[((y * FINE + fy) * n + x * FINE + fx) as usize];
-                // Colour weighted by cover, so the plate's edge does not pick up a dark fringe.
+                // Colour weighted by cover, so the bars don't pick up a dark fringe.
                 sum = [sum[0] + p[0] * p[3], sum[1] + p[1] * p[3], sum[2] + p[2] * p[3], sum[3] + p[3]];
             }
             let cover = sum[3].max(1e-6);
@@ -111,9 +107,21 @@ mod tests {
 
     #[test]
     fn the_mark_stays_inside_its_square() {
-        let bars = bars(26);
-        assert!(bars.len() > 50);
-        assert!(bars.iter().all(|b| b.x0 >= 0.0 && b.x1 <= 1.0 && b.y0 >= 0.0 && b.y1 <= 1.0 && b.x0 < b.x1));
+        // Whole, at rest, and thrown twice as far as it rests, which is further than the cracks ever open.
+        for open in [0.0, 1.0, 2.0] {
+            let bars = bars(26, [open; 4]);
+            assert!(bars.len() > 50);
+            assert!(bars.iter().all(|b| b.x0 >= 0.0 && b.x1 <= 1.0 && b.y0 >= 0.0 && b.y1 <= 1.0 && b.x0 < b.x1), "open {open}");
+        }
         assert_eq!(icon(32).len(), 32 * 32 * 4);
+    }
+
+    #[test]
+    fn only_the_scanlines_are_opaque() {
+        let pixels = icon(100);
+        let alpha = |x: usize, y: usize| pixels[(y * 100 + x) * 4 + 3];
+        assert_eq!(alpha(50, 50), 0);
+        assert_eq!(alpha(30, 21), 255);
+        assert_eq!(alpha(30, 24), 0);
     }
 }

@@ -7,7 +7,7 @@
 //! switch, and asks for the next key pressed when a trigger is being rebound.
 
 use crate::look;
-use crate::macros::{Input, Macro, Mode, Step};
+use crate::macros::{Input, Macro, Mode, Spot, Step};
 #[cfg(not(windows))]
 use device_query::{DeviceQuery, DeviceState};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
@@ -52,6 +52,7 @@ pub enum Capture {
 
 struct Shared {
     on: AtomicBool,
+    remote_pause: Arc<AtomicBool>,
     quit: AtomicBool,
     blocked: AtomicBool,
     /// Whether macros stop while the player types in Roblox's chat, and whether they are typing in it now.
@@ -67,6 +68,12 @@ struct Shared {
     fired: std::sync::atomic::AtomicUsize,
 }
 
+impl Shared {
+    fn can_play(&self) -> bool {
+        self.on.load(Relaxed) && !self.remote_pause.load(Relaxed)
+    }
+}
+
 pub struct Engine {
     macros: mpsc::Sender<Vec<Macro>>,
     shared: Arc<Shared>,
@@ -77,6 +84,7 @@ impl Engine {
         let (macros, incoming) = mpsc::channel();
         let shared = Arc::new(Shared {
             on: AtomicBool::new(false),
+            remote_pause: Arc::default(),
             quit: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
             chat: AtomicBool::new(false),
@@ -106,6 +114,11 @@ impl Engine {
 
     pub fn set_on(&self, on: bool) {
         self.shared.on.store(on, Relaxed);
+    }
+
+    /// The API watcher can pause playback even when there is no window drawing in the tray.
+    pub fn remote_pause(&self) -> Arc<AtomicBool> {
+        self.shared.remote_pause.clone()
     }
 
     /// Whether to stop every macro while the player types in Roblox's chat: from a press of / in the game until
@@ -539,6 +552,46 @@ mod hook {
             assert_eq!((first >= 1, while_off, fired() > while_off), (true, first, true));
         }
 
+        #[test]
+        fn a_remote_pause_stops_a_run_without_changing_the_master_switch() {
+            use crate::engine::Engine;
+            use crate::macros::{Macro, Mode, Step};
+            let _turn = TURN.lock();
+            let settle = || std::thread::sleep(std::time::Duration::from_millis(100));
+            let side = |w| unsafe { pointer(0, w, &Pointer { x: 0, y: 0, data: 1 << 16, flags: 0, time: 0, extra: 0 } as *const Pointer as isize) };
+            let engine = Engine::start();
+            let pause = engine.remote_pause();
+            engine.set_macros(vec![Macro {
+                name: "test".into(),
+                trigger: "Mouse4".into(),
+                mode: Mode::Hold,
+                enabled: true,
+                steps: vec![Step::Wait(60_000)],
+                ..Macro::default()
+            }]);
+            engine.set_on(true);
+            settle();
+            side(0x20B);
+            settle();
+            let fired = || engine.shared.fired.load(Relaxed);
+            let first = fired();
+            pause.store(true, Relaxed);
+            settle();
+            let paused = fired();
+            pause.store(false, Relaxed);
+            settle();
+            // A new run can only start if the original, long-waiting run was cancelled.
+            let resumed = fired();
+            engine.set_on(false);
+            pause.store(true, Relaxed);
+            settle();
+            pause.store(false, Relaxed);
+            settle();
+            let off = fired();
+            side(0x20C);
+            assert_eq!((first, paused, resumed, off), (1, 1, 2, 2));
+        }
+
         /// Left and right Ctrl are taken as the key that starts a macro, and a macro on each fires: one held, one
         /// pressed. Handed to the hooks as Windows tells them (each Ctrl has its own code, and the right one is an
         /// extended key); the macros only wait, so nothing is pressed.
@@ -646,10 +699,18 @@ mod hook {
 /// Which program's window is in front, on Windows.
 #[cfg(windows)]
 mod front {
+    #[repr(C)]
+    struct Place {
+        x: i32,
+        y: i32,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn GetForegroundWindow() -> isize;
         fn GetWindowThreadProcessId(window: isize, process: *mut u32) -> u32;
+        fn WindowFromPoint(place: Place) -> isize;
+        fn GetAncestor(window: isize, which: u32) -> isize;
     }
 
     #[link(name = "kernel32")]
@@ -675,6 +736,17 @@ mod front {
             }
             self.1
         }
+    }
+
+    /// Where the inside of Roblox's window is on the screen, if that is what lies under the place `x`, `y`.
+    pub fn under(x: i32, y: i32) -> Option<[i32; 4]> {
+        // 2 asks for the whole window a part of one belongs to.
+        let window = unsafe { GetAncestor(WindowFromPoint(Place { x, y }), 2) };
+        let mut id = 0;
+        unsafe { GetWindowThreadProcessId(window, &mut id) };
+        let [left, top, wide, tall] = is_roblox(&program(id)).then(|| crate::look::inside(window)).flatten()?;
+        // On its title bar or its edge, the place is not in the game.
+        ((left..left + wide).contains(&x) && (top..top + tall).contains(&y)).then_some([left, top, wide, tall])
     }
 
     /// The path of the program running as process `id`; empty if Windows will not say.
@@ -739,6 +811,27 @@ enum Act {
         settle: Duration,
         patience: Option<Duration>,
     },
+    /// Put the pointer on this spot of the game's window, as it is put on a picture, and click there if the spot
+    /// says so.
+    Point {
+        spot: Spot,
+        glide: Duration,
+        settle: Duration,
+    },
+}
+
+/// Where the pointer is now, as a step can put it there again, and whether that is in Roblox's window: then it is
+/// measured from the corner of the inside of that window, and otherwise from the corner of the main screen. None
+/// if the system will not say, or the pointer is on neither.
+pub fn pointed() -> Option<(Spot, bool)> {
+    let enigo = Enigo::new(&Settings::default()).ok()?;
+    let (x, y) = enigo.location().ok()?;
+    #[cfg(windows)]
+    if let Some([left, top, wide, tall]) = front::under(x, y) {
+        return Some((Spot::at(x - left, y - top, wide as u32, tall as u32), true));
+    }
+    let (wide, tall) = enigo.main_display().ok()?;
+    ((0..wide).contains(&x) && (0..tall).contains(&y)).then(|| (Spot::at(x, y, wide as u32, tall as u32), false))
 }
 
 /// How long between two looks at the game for a picture, and between the look that finds it and the one that
@@ -799,8 +892,8 @@ impl Snap {
 
 /// One watched macro.
 struct Slot {
-    /// For snap tap, which nothing starts, the first of its two keys stands in.
-    trigger: Input,
+    /// None for snap tap and loop, which run whenever they are on.
+    trigger: Option<Input>,
     snap: Option<Snap>,
     mode: Mode,
     acts: Arc<[Act]>,
@@ -831,14 +924,16 @@ impl Slot {
                 settle: Duration::from_millis(sight.rest.into()),
                 patience: (sight.timeout > 0).then(|| Duration::from_millis(sight.timeout.into())),
             }),
+            Step::Point(spot) => Some(Act::Point {
+                spot: spot.clone(),
+                glide: Duration::from_millis(spot.glide.into()),
+                settle: Duration::from_millis(spot.rest.into()),
+            }),
         });
         let switch = if m.switch.is_empty() { None } else { Some(Input::named(&m.switch)?) };
         let snap = m.snap();
         Some(Slot {
-            trigger: match snap {
-                Some(pair) => pair.0,
-                None => Input::named(&m.trigger)?,
-            },
+            trigger: if m.mode.needs_trigger() { Some(Input::named(&m.trigger)?) } else { None },
             snap: snap.map(|(one, other)| Snap::new([one, other])),
             mode: m.mode,
             acts: acts.collect::<Option<_>>()?,
@@ -896,6 +991,7 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
             let presses = |act: &Act| match act {
                 Act::Send(input, _) => Some(*input),
                 Act::Find { .. } => Some(Input::Mouse(0)),
+                Act::Point { spot, .. } if spot.click => Some(Input::Mouse(0)),
                 _ => None,
             };
             pressed = slots.iter().flat_map(|s| s.acts.iter()).filter_map(presses).collect();
@@ -919,7 +1015,8 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
             chat_was = down;
         }
         shared.chatting.store(chatting, Relaxed);
-        if capturing || recording || !playing || chatting || !shared.on.load(Relaxed) {
+        let can_play = playing && !chatting && shared.can_play();
+        if capturing || recording || !can_play {
             for slot in &mut slots {
                 slot.stop.store(true, Relaxed);
                 // A key let go for the player is theirs again once they press it; nothing is owed.
@@ -965,7 +1062,7 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
             continue;
         }
         (seen, clicking) = (None, None);
-        if slots.is_empty() || !playing || chatting || !shared.on.load(Relaxed) {
+        if slots.is_empty() || !can_play {
             continue;
         }
         reader.refresh();
@@ -982,7 +1079,7 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
                 }
             }
             if !slot.on {
-                slot.was_down = is_down(slot.trigger);
+                slot.was_down = slot.trigger.is_some_and(is_down);
                 slot.snap = slot.snap.take().map(|snap| Snap::new(snap.keys));
                 continue;
             }
@@ -997,7 +1094,7 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
                 }
                 continue;
             }
-            let down = is_down(slot.trigger);
+            let down = slot.trigger.is_some_and(is_down);
             // Not folded into one `&&`: that would skip noting the key's release, and it would never be pressed again.
             let was_down = std::mem::replace(&mut slot.was_down, down);
             let pressed = down && !was_down;
@@ -1008,6 +1105,7 @@ fn watch(incoming: mpsc::Receiver<Vec<Macro>>, shared: Arc<Shared>) {
                 Mode::Hold if !down => slot.stop.store(true, Relaxed),
                 Mode::Toggle if pressed && busy => slot.stop.store(true, Relaxed),
                 Mode::Toggle if pressed => slot.start(&shared),
+                Mode::Loop if !busy => slot.start(&shared),
                 _ => {}
             }
         }
@@ -1028,6 +1126,32 @@ fn rest(until: Instant, stop: &AtomicBool) -> bool {
         thread::sleep(left.min(TICK));
     }
     !stop.load(Relaxed)
+}
+
+/// Takes the pointer to `x`, `y` on the screen over `glide`, rests it there for `settle`, and clicks if `click`.
+/// False if `stop` was set on the way.
+fn arrive(enigo: &mut Enigo, (x, y): (i32, i32), glide: Duration, settle: Duration, click: bool, stop: &AtomicBool) -> bool {
+    let (from_x, from_y) = enigo.location().unwrap_or((x, y));
+    let steps = ((glide.as_millis() / GLIDE.as_millis()) as i32).max(1);
+    for step in 1..=steps {
+        let _ = enigo.move_mouse(from_x + (x - from_x) * step / steps, from_y + (y - from_y) * step / steps, Coordinate::Abs);
+        // One jump takes no time at all.
+        if steps > 1 && !rest(Instant::now() + GLIDE, stop) {
+            return false;
+        }
+    }
+    // A nudge there and back, as Roblox goes by the pointer moving, not by where it was put.
+    let _ = enigo.move_mouse(1, 0, Coordinate::Rel);
+    let _ = enigo.move_mouse(-1, 0, Coordinate::Rel);
+    if !rest(Instant::now() + settle, stop) {
+        return false;
+    }
+    if click {
+        send(enigo, Input::Mouse(0), Direction::Press);
+        thread::sleep(HOLD);
+        send(enigo, Input::Mouse(0), Direction::Release);
+    }
+    true
 }
 
 /// Plays the steps until they end or `stop` is set, then lets go of anything still held down. With a `gap`, two
@@ -1103,25 +1227,18 @@ fn run(acts: &[Act], repeat: bool, gap: Option<Duration>, stop: &AtomicBool) {
                     };
                     // Not there in time: this run ends here, and a macro that repeats starts again from its first step.
                     let Some((x, y)) = place else { break 'pass };
-                    let (x, y) = (x as i32, y as i32);
-                    let (from_x, from_y) = enigo.location().unwrap_or((x, y));
-                    let steps = ((glide.as_millis() / GLIDE.as_millis()) as i32).max(1);
-                    for step in 1..=steps {
-                        let _ = enigo.move_mouse(from_x + (x - from_x) * step / steps, from_y + (y - from_y) * step / steps, Coordinate::Abs);
-                        // One jump takes no time at all.
-                        if steps > 1 && !rest(Instant::now() + GLIDE, stop) {
-                            break 'run;
-                        }
-                    }
-                    // A nudge there and back, as Roblox goes by the pointer moving, not by where it was put.
-                    let _ = enigo.move_mouse(1, 0, Coordinate::Rel);
-                    let _ = enigo.move_mouse(-1, 0, Coordinate::Rel);
-                    if !rest(Instant::now() + *settle, stop) {
+                    if !arrive(&mut enigo, (x as i32, y as i32), *glide, *settle, true, stop) {
                         break 'run;
                     }
-                    send(&mut enigo, Input::Mouse(0), Direction::Press);
-                    thread::sleep(HOLD);
-                    send(&mut enigo, Input::Mouse(0), Direction::Release);
+                }
+                Act::Point { spot, glide, settle } => {
+                    // The window in front is the game's while a macro runs. Where Lore cannot tell windows apart, the
+                    // spot was taken on the whole screen, and that is where it is put.
+                    let screen = enigo.main_display().ok().map(|(wide, tall)| [0, 0, wide, tall]);
+                    let Some(window) = look::frame().or(screen) else { continue };
+                    if !arrive(&mut enigo, spot.on(window), *glide, *settle, spot.click, stop) {
+                        break 'run;
+                    }
                 }
             }
         }

@@ -2,10 +2,10 @@
 
 <img src="docs/intro.gif" width="640" alt="The Lore logo: its pieces fly in from the sides and come together, then the name appears">
 
-### Macros for Roblox Rivals
+**Macros for Roblox Rivals**
 
-Pick a key, and Lore plays a short run of key presses, clicks and waits whenever it goes down.<br>
-Your own key binds, ready-made macros, and a maker to build your own. **Free, and always will be.**
+Play with your own key binds. Find a macro in Discovery, or build one in the Macro Studio.<br>
+**Free, and always will be.**
 
 <br>
 
@@ -22,7 +22,7 @@ Your own key binds, ready-made macros, and a maker to build your own. **Free, an
 
 <br>
 
-[Getting started](#getting-started) · [Features](#features) · [Discovery](#discovery) · [Writing macros](#writing-a-macro-by-hand) · [Questions](#questions)
+[Download](#download) · [What's new](#whats-new-in-v11) · [Getting started](#getting-started) · [Discovery](#discovery) · [Macro Studio](#making-a-macro)
 
 </div>
 
@@ -35,6 +35,15 @@ Your own key binds, ready-made macros, and a maker to build your own. **Free, an
 > Macros may be against Roblox's rules or a game's. Whether to use them is your call.
 
 <br>
+
+## What's new in v1.1
+
+- **A new look.** Choose the Simple sidebar or the Modern dock. The selection stretches into liquid drops between tabs, and pages slide in from the direction of their tab.
+- **More ways to play.** Loop runs a macro while it's switched on. Take a point captures a spot in the game window for the macro to move to or click.
+- **About and release notes.** Check for updates, browse older versions, and see what's changed the first time you open a new version.
+- **27 interface languages.** Lore starts in your system language when available; change it anytime in Settings.
+
+[Full changelog](changelog.json)
 
 <p align="center">
   <img src="docs/macro.png" width="820" alt="A Discovery macro open in Lore, with its steps playing">
@@ -121,10 +130,14 @@ Make the file runnable with `chmod +x Lore-*-linux-x86_64` and start it. Lore ne
 
 **3. Add a macro.** Open **Discovery**, pick one and press **Add**. Lore asks which key should start it: press that key.
 
-**4. Play.** Switch it on in **Your macros** and press its key in game. On Windows a macro fires only while Roblox is the window in front, so its key does nothing anywhere else. **Turn all off** in Your macros (or the switch at the bottom of the sidebar) stops every macro at once, and **Turn back on** brings back the ones that were on.
+**4. Play.** Open **Your macros**, switch the macro on, and press its key in game. On Windows a macro fires only while Roblox is the window in front, so its key does nothing anywhere else. **Turn all off** in Your macros (or the master switch in the navigation) stops every macro at once, and **Turn back on** brings back the ones that were on.
+
+Under **Settings → Appearance**, pick **Simple** for the classic labeled sidebar or **Modern** for the glowing icon dock shown here. Pages slide vertically in Simple and horizontally in Modern, following the order of the tabs. Hover over a dock icon to see its name. Lore remembers your choice; both looks share the same library and settings.
+
+At startup and when opening Discovery or the macro maker, Lore picks the **original v1** intro or one of seven variations: **Fracture**, **Scanline**, **Echo**, **Crossfire**, **Vortex**, **Cascade**, and **Tidal**. The pieces burst into glowing sparks as they meet. The same style won’t play twice in a row during a session. Press **Esc** to skip. With Windows animation effects turned off, startup shows a still logo and pages open directly.
 
 </td>
-    <td width="55%"><img src="docs/settings.png" alt="The Settings page with the key binds read from a settings code, and the switches under them"></td>
+    <td width="55%"><img src="docs/settings.png" alt="The Settings page with preferences and key binds"></td>
   </tr>
 </table>
 
@@ -132,7 +145,7 @@ Make the file runnable with `chmod +x Lore-*-linux-x86_64` and start it. Lore ne
 
 <img src="docs/library.png" alt="Two macros in the library, each with its steps and the key that starts it">
 
-Every macro you've added, with its steps, the key that starts it (click it to change it) and a switch. The pin keeps it at the top of the list, the pencil opens it in the maker to change it, and the grid publishes it to Discovery. A macro runs in one of four ways:
+Every macro you've added, with its steps, its trigger (if it has one) and a switch. The pin keeps it at the top of the list, the pencil opens it in the maker to change it, and the grid publishes it to Discovery. A macro runs in one of five ways:
 
 | | |
 | --- | --- |
@@ -140,30 +153,35 @@ Every macro you've added, with its steps, the key that starts it (click it to ch
 | **While held** | Repeats its steps for as long as you hold the key. |
 | **Start and stop** | Press once to start it repeating, and again to stop. |
 | **Snap tap** | No key starts it. It names two keys that oppose each other, such as A and D: while you hold both, the one you pressed last wins, so you change direction without letting go of the other. |
+| **Loop** | Repeats while the macro is switched on. There is no trigger key. Use the optional on/off key to control it in game. |
 
 Each key starts one macro: giving a second macro the same key switches the first one off, and Lore says so. Anything a macro is holding down is let go when it stops.
 
-Under the list is a picture of your keyboard and mouse. A key that starts a macro stands taller: white while the macro is on, with a little of the drifting colours of Lore's mark under it, and outlined while it is off. Pointing at it says which macro. Drag a macro from the list onto a key to start it with that key, or click the key and pick the macro from the list that opens. The keyboard button beside **Turn all off** hides the picture. The number pad isn't drawn; click a macro's key in the list to put it there.
+Under the list, hover over a key or mouse button to zoom in and see its assignment above the keyboard. Hover over mouse button **4** or **5**, or a macro assigned to one of them, and the mouse turns to show the thumb buttons. You can move straight to the wheel for middle click without losing the side view. With Windows animation effects turned off, the controls stay still.
+
+Keys assigned to macros glow purple while on and are outlined while off. Drag a macro onto a key or mouse button to assign it, or click the control and pick a macro from the list. The keyboard button beside **Turn all off** hides the picture. The number pad isn't drawn; click a macro's key in the list to put it there.
 
 ## Discovery
 
-<img src="docs/discovery.png" alt="Discovery with seven macros, each showing its author and how often it was added">
+<img src="docs/discovery.png" alt="Discovery with a search field, playback filters, and Lore's built-in macros">
 
 Macros from Lore and from other players, with a search and filters for how they run. Sort them as featured, most downloaded, newest or A to Z. A player's macro shows how many players have added it, and authors Lore vouches for get a blue tick.
 
-A Discovery macro comes without a key: when you add it, Lore asks you to press the one you want, and it stays off until you do. If a macro slides and you have **Easy Slide** on in Rivals, Lore asks whether to use your Crouch key or your Slide key; with Easy Slide off it uses Slide.
+A Discovery macro comes without a trigger key. If its mode needs one, Lore asks you to pick it when you add the macro. If a macro slides and you have **Easy Slide** on in Rivals, Lore asks whether to use your Crouch key or your Slide key; with Easy Slide off it uses Slide.
 
 The list is fetched from [lore.pirxcy.dev](https://lore.pirxcy.dev) each time you open the tab. Offline, you'll see the ones built into Lore.
 
 ## Making a macro
 
-<img src="docs/maker.png" alt="The macro maker with two jump steps and a wait between them">
+<img src="docs/maker.png" alt="The macro maker with setup on the left and a captured mouse coordinate on the right">
 
 Give it a name, then add steps: a key, a wait, a mouse move, a turn of the mouse wheel, or an image to click. A key can be one of your binds (**Jump**, **Crouch**…), so it presses each player's own key once you share it. The steps run left to right, with the wait between two steps in the gap. Drag a step to move it: the others make room as it passes them, and it drops into the place it is over. A macro too long for the window scrolls sideways, with the bar under the steps or with the mouse wheel while the pointer is over them.
 
 **Snap tap** is made here too: pick it beside the other ways to run, and its steps are just its two keys. Discovery has one for A and D and one for W and S.
 
 **An image to click** waits until a picture is on your screen, then clicks the middle of it: a button that comes up between rounds, say. Snip the picture off your own screen with Win+Shift+S while it shows in game, then pick the saved PNG file (Windows keeps snips in `Pictures\Screenshots`). Lore goes by its shapes, so it is still found lit up under the pointer or with sparkles over it, but it has to be the same size as when you snipped it. Only the game's own window is searched, on your main screen, and a button that is still sliding in is waited for until it stops. It needs lettering or a shape in it, not one flat colour, and can be 400 pixels each way at most. Set the macro to **Start and stop** with a wait after the image, and Lore keeps watching for it. The line under the picture says how it is clicked, and opens the times to change: whether the pointer **glides** to it (over 100 ms, or however long you set) or **snaps** to it in one jump, how long it rests there before the click, and how long Lore looks before it gives up. With no limit it looks until the macro is stopped. A run that gives up ends there, and a macro that repeats starts again from its first step. Windows only. A macro with one can be shared as a file or published to Discovery, and its picture goes with it; Discovery takes 512 KB of pictures in one macro at most.
+
+**Take a point** gives you three seconds to put the pointer where you want it. Lore captures that position and can move there or click it. Open the options under the point to pick **Click** or **Only move**, edit the X and Y coordinates, or change how the pointer gets there. Press **Esc** or **Cancel** to stop the countdown. The point keeps the same relative position if the Roblox window changes size. Where Lore can't read the Roblox window, it uses the main screen. Points can be shared in `.lore` files or published to Discovery.
 
 Two more settings sit under the key that fires it. **On/off key** is a key that switches the macro on and off while you play, so you don't have to come back to Lore; the library shows it beside the macro. **Input limit** is the most keys it presses a second: it holds back a macro that's faster than the game can follow, and it paces a repeating macro that has no waits of its own.
 
@@ -196,14 +214,14 @@ No. It only checks which keys are down, and presses keys of its own when a macro
 <summary><b>Can someone else's macro do anything harmful?</b></summary>
 <br>
 
-A macro can only press the keys Lore knows, click, move the mouse and wait. A repeating macro has to wait at least 5 ms each time round, and nothing runs until you give it a key and switch it on.
+A macro can only press the keys Lore knows, click, move the mouse and wait. A repeating macro needs at least 5 ms of waits per cycle or an input limit. Review its steps before switching it on.
 </details>
 
 <details>
 <summary><b>Can macros stop while I type in chat?</b></summary>
 <br>
 
-Switch on **Roblox Chat detection** in Settings. Pressing `/` in game opens the chat, so Lore stops every macro from then until you press Enter or Esc, and the sidebar says they are paused. Lore can't see a chat closed by clicking outside it: press Esc and they come back.
+Switch on **Roblox Chat detection** in Settings. Pressing `/` in game opens the chat, so Lore stops every macro from then until you press Enter or Esc, and the master switch status says they are paused. Lore can't see a chat closed by clicking outside it: press Esc and they come back.
 </details>
 
 <details>
@@ -211,6 +229,13 @@ Switch on **Roblox Chat detection** in Settings. Pressing `/` in game opens the 
 <br>
 
 On Windows, yes. Switch on **Close to system tray** in Settings: closing the window then tucks Lore into the system tray with your macros still on, and a notification says so. Click the icon to open Lore again, or right-click it to quit.
+</details>
+
+<details>
+<summary><b>Can I use Lore in my language?</b></summary>
+<br>
+
+Lore uses your system's language on first launch, when available. Change it in **Settings → Language**. There are 27 interface languages, including English. If Lore doesn't have your language, it falls back to English. Japanese, Korean and Chinese need a system font; on Linux, install Noto Sans CJK if those options won't open.
 </details>
 
 <details>
@@ -225,6 +250,8 @@ In one file: `%APPDATA%\Lore\data\app.ron` on Windows, `~/Library/Application Su
 <br>
 
 Opening Discovery fetches the list from lore.pirxcy.dev, and the authors' pictures from Discord. Logging in and publishing talk to lore.pirxcy.dev too, and adding a player's macro tells it so, to be counted once. Your settings code and your library never leave your computer, and the Discord status only talks to the Discord app on your computer.
+
+At launch and about once a minute, Lore checks the API for an update, an announcement or a playback pause. An update opens the official release page when you click it. A playback pause stops running macros without changing your library or which macros are switched on. If the check fails, Lore keeps the last status it received during that run.
 </details>
 
 <details>
@@ -253,8 +280,8 @@ A macro is a piece of JSON. Copy one, open **Your macros** and press Ctrl+V. A l
 
 | Field | What it takes |
 | --- | --- |
-| `trigger` | The key that starts it. Leave it out and the player is asked for one. |
-| `mode` | `press` runs the steps once; `hold` repeats them while the key is held; `toggle` starts them repeating and stops them on the next press. |
+| `trigger` | The key that starts it. Leave it out and the player is asked for one if the mode needs it. |
+| `mode` | `press` runs the steps once, `hold` repeats while held, `toggle` starts or stops repeating, `snap` picks the last pressed of two keys, and `loop` repeats while switched on. |
 | `steps` | `{"tap": key}`, `{"down": key}`, `{"up": key}`, `{"wait": milliseconds}`, `{"move": [right, down]}`, `{"scroll": notches down, or below zero for up}`, `{"image": a PNG file as base64}`, or with its times in milliseconds `{"image": {"png": ..., "glide": 100, "rest": 120, "timeout": 0}}`. |
 | `switch` | A key that switches it on and off from in game. Optional, and not the same as `trigger`. |
 | `limit` | The most presses (and mouse moves) a second, up to 200. Optional; leave it out for no limit. |
@@ -264,7 +291,7 @@ A key in a step can be one of the player's binds: `"@Crouch"` presses whichever 
 > [!TIP]
 > A `tap` presses and lets go at once. If the game needs the key held for a moment, use `down`, `wait`, `up`.
 
-- A `hold` or `toggle` macro's waits must add up to 5 ms or more, unless it has a `limit`. On macOS and Linux it can't press its own key.
+- A `hold`, `toggle` or `loop` macro's waits must add up to 5 ms or more, unless it has a `limit`. On macOS and Linux a macro can't press its own trigger key.
 - Up to 500 steps, and no single wait over a minute.
 
 <details>
@@ -288,11 +315,14 @@ On Linux, install `libx11-dev`, `libxkbcommon-dev` and `libgtk-3-dev` first. The
 | `LORE_DATA` | Keeps everything in another file and leaves the `.lore` file type alone, so a test copy doesn't touch your real library. |
 | `LORE_API` | Points Lore at another copy of its API. |
 
-`lore shot <png> [page] [seconds]` opens the window, saves a picture of it and exits; it's how the pictures here were made. Pushing a `v*` tag that matches the version in `Cargo.toml` builds a release for every system.
+`lore shot <png> [page] [seconds]` opens the window, saves a picture of it and exits; it's how the pictures here were made. `lore changelog` prints the bundled release notes.
+
+Pushing a tag that matches `Cargo.toml` builds and verifies the four downloads in [GitHub Actions](https://github.com/PirxcyFinal/Lore/actions/workflows/release.yml). Publish them together with the notes from `changelog.json`; only then set `latest_version` on the Lore API.
 
 ## Credits
 
-- The intro's motion is "Easing", [Motion Prompt #009](https://showheyohtaki.github.io/motion-prompt/#009) by Shohei Ohtaki (MIT), with its timing and curve kept.
+- The original v1 intro uses “Easing”, [Motion Prompt #009](https://showheyohtaki.github.io/motion-prompt/#009) by Shohei Ohtaki (MIT), with its timing and curve kept. The other intros use the same curve with a faster flight.
+- The dock and sidebar selection adapt “Liquid motion”, [Motion Prompt #013](https://showheyohtaki.github.io/motion-prompt/#013) by Shohei Ohtaki (MIT © 2026).
 - The text is set in Coolvetica by Typodermic Fonts, included in `assets/`. The logo's name flickers into Consolas, read from the system where it's installed.
 
 <br>

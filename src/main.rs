@@ -14,11 +14,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api;
+mod changelog;
 mod discord;
 mod engine;
 mod filetype;
 mod gui;
 mod instance;
+mod lang;
+mod liquid;
 mod logo;
 mod look;
 mod macros;
@@ -31,6 +34,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] => window(None)?,
         ["--version" | "-V"] => println!("lore {}", env!("CARGO_PKG_VERSION")),
+        ["changelog"] => print!("{}", changelog::printed()),
         ["open", file] => window(Some(file))?,
         [file] if file.to_lowercase().ends_with(".lore") => window(Some(file))?,
         ["icon", path] | ["icon", path, _] => {
@@ -49,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             gui::run(Some(gui::Shot { path: path.into(), page, seconds, hover, drag, held: false }), None)?;
         }
         _ => {
-            eprintln!("usage: lore [--version | open <file.lore> | icon <png> [size]]");
+            eprintln!("usage: lore [--version | changelog | open <file.lore> | icon <png> [size]]");
             std::process::exit(2);
         }
     }

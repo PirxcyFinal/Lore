@@ -4,6 +4,7 @@
 //! `{"name": "...", "trigger": "Mouse5", "mode": "hold", "steps": [{"tap": "E"}, {"wait": 40}]}`.
 //! Pasted text and the bundled directory both come through `parse`, so nothing unchecked reaches the engine.
 
+use crate::lang::tr;
 use crate::look;
 use crate::settings::Bind;
 use device_query::Keycode as K;
@@ -182,15 +183,35 @@ pub enum Mode {
     /// Snap tap. Nothing starts it and no steps run: its two steps name two keys that oppose each other, and while
     /// both are held the one pressed last wins, the other being let go for the player.
     Snap,
+    /// The steps loop continuously for as long as the macro is on.
+    Loop,
 }
 
 impl Mode {
+    /// Whether this mode needs a trigger key to start it.
+    pub fn needs_trigger(self) -> bool {
+        !matches!(self, Mode::Snap | Mode::Loop)
+    }
+
+    /// What it is called wherever it is named: on the maker's and Discovery's chips, and under a macro's name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Press => tr!("Once per press"),
+            Mode::Hold => tr!("While held"),
+            Mode::Toggle => tr!("Start and stop"),
+            Mode::Snap => tr!("Snap tap"),
+            Mode::Loop => tr!("Loop"),
+        }
+    }
+
+    /// The same at more length, for when it is pointed at.
     pub fn says(self) -> &'static str {
         match self {
-            Mode::Press => "Runs once per press",
-            Mode::Hold => "Repeats while held",
-            Mode::Toggle => "Press to start, press again to stop",
-            Mode::Snap => "Of its two keys, the one pressed last wins",
+            Mode::Press => tr!("Runs once per press"),
+            Mode::Hold => tr!("Repeats while held"),
+            Mode::Toggle => tr!("Press to start, press again to stop"),
+            Mode::Snap => tr!("Of its two keys, the one pressed last wins"),
+            Mode::Loop => tr!("Loops continuously while on"),
         }
     }
 }
@@ -212,6 +233,47 @@ pub enum Step {
     Scroll(i32),
     /// Wait until this picture is on the screen, then click it.
     Image(Sight),
+    /// Put the pointer on a spot of the game's window, and click there if asked.
+    Point(Spot),
+}
+
+/// A spot in the game's window, taken from where the player held the pointer. `x` and `y` are pixels from the top
+/// left corner of the inside of the window, which was `w` by `h` then; in a window of another size the spot keeps
+/// its share of the way across and down. Both sizes are 0 until a spot is taken. The times are in milliseconds
+/// and mean what a picture's do.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Spot {
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    /// Whether the left button is clicked there, or the pointer is only put there.
+    #[serde(default = "yes")]
+    pub click: bool,
+    #[serde(default = "glide")]
+    pub glide: u32,
+    #[serde(default = "rest")]
+    pub rest: u32,
+}
+
+impl Spot {
+    /// The widest and tallest a window is taken to be.
+    pub const WIDEST: u32 = 16_384;
+
+    pub fn at(x: i32, y: i32, w: u32, h: u32) -> Spot {
+        Spot { x, y, w, h, click: true, glide: Sight::GLIDE, rest: Sight::REST }
+    }
+
+    /// Where the spot is on the screen when the inside of the game's window is at `left`, `top` and is `width` by
+    /// `height`: the very pixel in a window the size it was taken in, and the same share of the way otherwise.
+    pub fn on(&self, [left, top, width, height]: [i32; 4]) -> (i32, i32) {
+        let share = |at: i32, of: u32, now: i32| (i64::from(at) * i64::from(now) / i64::from(of.max(1))) as i32;
+        (left + share(self.x, self.w, width), top + share(self.y, self.h, height))
+    }
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// A picture to click and how it is clicked. The picture is a PNG file as base64 text, snipped from the player's
@@ -284,13 +346,16 @@ impl From<Sight> for Seen {
 impl Step {
     pub fn says(&self) -> String {
         match self {
-            Step::Down(k) => format!("Hold {k}"),
-            Step::Up(k) => format!("Release {k}"),
-            Step::Tap(k) => format!("Tap {k}"),
-            Step::Wait(ms) => format!("Wait {ms} ms"),
-            Step::Move(x, y) => format!("Move the mouse {x}, {y}"),
-            Step::Scroll(n) => format!("Scroll {} {}", if *n < 0 { "up" } else { "down" }, n.abs()),
-            Step::Image(_) => "Click the image".into(),
+            Step::Down(k) => tr!("Hold {key}", key = k),
+            Step::Up(k) => tr!("Release {key}", key = k),
+            Step::Tap(k) => tr!("Tap {key}", key = k),
+            Step::Wait(ms) => tr!("Wait {ms} ms", ms),
+            Step::Move(x, y) => tr!("Move the mouse {x}, {y}", x, y),
+            Step::Scroll(n) if *n < 0 => tr!("Scroll up {n}", n = n.abs()),
+            Step::Scroll(n) => tr!("Scroll down {n}", n),
+            Step::Image(_) => tr!("Click the image").into(),
+            Step::Point(spot) if spot.click => tr!("Click at {x}, {y}", x = spot.x, y = spot.y),
+            Step::Point(spot) => tr!("Move to {x}, {y}", x = spot.x, y = spot.y),
         }
     }
 }
@@ -346,30 +411,36 @@ fn is_zero(n: &u64) -> bool {
 impl Macro {
     /// Why this macro cannot be used, if it cannot.
     pub fn check(&self) -> Result<(), String> {
-        let name = if self.name.trim().is_empty() { "A macro" } else { self.name.as_str() };
+        let name = if self.name.trim().is_empty() { tr!("A macro") } else { self.name.as_str() };
         let fail = |why: String| Err(format!("{name}: {why}"));
         if self.name.trim().is_empty() || self.name.chars().count() > 60 {
-            return fail("the name has to be 1 to 60 characters".into());
+            return fail(tr!("the name has to be 1 to 60 characters").into());
         }
         let trigger = Input::named(&self.trigger);
         if trigger.is_none() && !self.trigger.is_empty() {
-            return fail(format!("\"{}\" is not a key Lore knows", self.trigger));
+            return fail(tr!("\"{key}\" is not a key Lore knows", key = self.trigger));
         }
         if self.steps.is_empty() || self.steps.len() > 500 {
-            return fail("it needs 1 to 500 steps".into());
+            return fail(tr!("it needs 1 to 500 steps").into());
         }
         if self.limit > LIMIT {
-            return fail(format!("an input limit is {LIMIT} a second at most"));
+            return fail(tr!("an input limit is {most} a second at most", most = LIMIT));
         }
         if !self.switch.is_empty() {
             match Input::named(&self.switch) {
-                None => return fail(format!("\"{}\" is not a key Lore knows", self.switch)),
-                Some(switch) if Some(switch) == trigger => return fail("its on/off key has to be another key than the one that starts it".into()),
+                None => return fail(tr!("\"{key}\" is not a key Lore knows", key = self.switch)),
+                Some(switch) if Some(switch) == trigger => {
+                    return fail(tr!("its on/off key has to be another key than the one that starts it").into());
+                }
                 Some(_) => {}
             }
         }
         if self.mode == Mode::Snap {
-            return if self.snap().is_some() { Ok(()) } else { fail("snap tap takes two keys, one each way, and they cannot be the same".into()) };
+            return if self.snap().is_some() {
+                Ok(())
+            } else {
+                fail(tr!("snap tap takes two keys, one each way, and they cannot be the same").into())
+            };
         }
         let mut waited = 0;
         for step in &self.steps {
@@ -378,47 +449,57 @@ impl Macro {
                     // "@Crouch" is whichever key the player has on Crouch; `resolved` puts the key in.
                     if let Some(action) = k.strip_prefix('@') {
                         if action.trim().is_empty() || action.chars().count() > 40 {
-                            return fail(format!("\"{k}\" does not name a key bind"));
+                            return fail(tr!("\"{key}\" does not name a key bind", key = k));
                         }
                         continue;
                     }
-                    let Some(input) = Input::named(k) else { return fail(format!("\"{k}\" is not a key Lore knows")) };
+                    let Some(input) = Input::named(k) else { return fail(tr!("\"{key}\" is not a key Lore knows", key = k)) };
                     if !input.presses() {
-                        return fail(format!("{k} can start a macro, but Lore cannot press it"));
+                        return fail(tr!("{key} can start a macro, but Lore cannot press it", key = k));
                     }
                     // Off Windows Lore reads the keyboard's state, where a key it pressed itself looks the same
                     // as yours, so a repeating macro that let go of its own key would stop itself. On Windows
                     // the two are told apart, and any key will do.
                     if !cfg!(windows) && Some(input) == trigger && self.mode != Mode::Press {
-                        return fail(format!(
-                            "a {} macro cannot press its own trigger ({k})",
-                            if self.mode == Mode::Hold { "hold" } else { "toggle" }
-                        ));
+                        return fail(tr!("a macro that repeats cannot press its own trigger ({key})", key = k));
                     }
                 }
-                Step::Wait(ms) if *ms > 60_000 => return fail("a wait can be a minute at most".into()),
+                Step::Wait(ms) if *ms > 60_000 => return fail(tr!("a wait can be a minute at most").into()),
                 Step::Wait(ms) => waited += ms,
                 Step::Move(..) => {}
-                Step::Scroll(n) if *n == 0 || n.unsigned_abs() > SCROLL => return fail(format!("a scroll is 1 to {SCROLL} notches up or down")),
-                Step::Scroll(_) => {}
-                Step::Image(_) if !cfg!(windows) => return fail("clicking an image works on Windows only".into()),
-                Step::Image(sight) if sight.png.is_empty() => return fail("pick the image to click".into()),
-                Step::Image(sight) if sight.glide.max(sight.rest) > Sight::SLOWEST => {
-                    return fail("the pointer can take 2 seconds at most to get to an image, and to rest on it".into());
+                Step::Scroll(n) if *n == 0 || n.unsigned_abs() > SCROLL => {
+                    return fail(tr!("a scroll is 1 to {most} notches up or down", most = SCROLL));
                 }
-                Step::Image(sight) if sight.timeout > Sight::PATIENCE => return fail("an image is looked for for 10 minutes at most".into()),
+                Step::Scroll(_) => {}
+                Step::Image(_) if !cfg!(windows) => return fail(tr!("clicking an image works on Windows only").into()),
+                Step::Image(sight) if sight.png.is_empty() => return fail(tr!("pick the image to click").into()),
+                Step::Image(sight) if sight.glide.max(sight.rest) > Sight::SLOWEST => {
+                    return fail(tr!("the pointer can take 2 seconds at most to get to an image, and to rest on it").into());
+                }
+                Step::Image(sight) if sight.timeout > Sight::PATIENCE => return fail(tr!("an image is looked for for 10 minutes at most").into()),
                 Step::Image(sight) => {
                     if let Err(why) = look::Picture::read(&sight.png) {
                         return fail(why);
                     }
                 }
+                Step::Point(spot) if spot.w == 0 || spot.h == 0 => return fail(tr!("take the point to go to").into()),
+                Step::Point(spot) if spot.w.max(spot.h) > Spot::WIDEST => {
+                    return fail(tr!("a point's window is {most} pixels across at most", most = Spot::WIDEST));
+                }
+                Step::Point(spot) if !(0..spot.w as i32).contains(&spot.x) || !(0..spot.h as i32).contains(&spot.y) => {
+                    return fail(tr!("the point has to be inside its window, which is {w} by {h}", w = spot.w, h = spot.h));
+                }
+                Step::Point(spot) if spot.glide.max(spot.rest) > Sight::SLOWEST => {
+                    return fail(tr!("the pointer can take 2 seconds at most to get to a point, and to rest on it").into());
+                }
+                Step::Point(_) => {}
             }
         }
         // Without a pause a repeating macro would flood the system with input. An input limit is one, for a
         // macro that has something to hold back.
         let limited = self.limit > 0 && self.steps.iter().any(|step| !matches!(step, Step::Wait(_)));
         if self.mode != Mode::Press && waited < 5 && !limited {
-            return fail("a repeating macro needs waits adding up to 5 ms or more, or an input limit".into());
+            return fail(tr!("a repeating macro needs waits adding up to 5 ms or more, or an input limit").into());
         }
         Ok(())
     }
@@ -462,11 +543,16 @@ impl Macro {
             let (Step::Down(k) | Step::Up(k) | Step::Tap(k)) = step else { continue };
             let Some(action) = k.strip_prefix('@') else { continue };
             let Some(bind) = crate::settings::find(binds, action) else {
-                let why =
-                    if binds.is_empty() { "paste your Rivals settings so Lore knows it" } else { "your settings have no key bind by that name" };
-                return Err(format!("{}: needs your {action} key; {why}", self.name));
+                let why = if binds.is_empty() {
+                    tr!("needs your {action} key; paste your Rivals settings so Lore knows it", action)
+                } else {
+                    tr!("needs your {action} key; your settings have no key bind by that name", action)
+                };
+                return Err(format!("{}: {why}", self.name));
             };
-            let Some(input) = bind.input else { return Err(format!("{}: your {action} key is {}, which Lore cannot press", self.name, bind.key)) };
+            let Some(input) = bind.input else {
+                return Err(format!("{}: {}", self.name, tr!("your {action} key is {key}, which Lore cannot press", action, key = bind.key)));
+            };
             *k = input.name().into();
         }
         real.check()?;
@@ -502,9 +588,9 @@ impl Macro {
     }
 
     pub fn runnable(&self, binds: &[Bind]) -> Result<Macro, String> {
-        // Snap tap is always at work while it is on: there is no key to start it.
-        if self.trigger.is_empty() && self.mode != Mode::Snap {
-            return Err(format!("{}: pick the key that starts it", self.name));
+        // Snap tap and loop run whenever they are on: there is no key to start them.
+        if self.trigger.is_empty() && self.mode.needs_trigger() {
+            return Err(format!("{}: {}", self.name, tr!("pick the key that starts it")));
         }
         self.resolved(binds)
     }
@@ -556,11 +642,11 @@ pub fn recorded(events: &[(Input, bool, std::time::Duration)], binds: &[Bind]) -
 pub fn parse(text: &str) -> Result<Vec<Macro>, String> {
     // Some editors start a file with a byte-order mark, which is not part of the JSON.
     let text = text.trim_start_matches('\u{feff}').trim();
-    let bad = |e: serde_json::Error| format!("That is not a macro: {e}");
+    let bad = |why: serde_json::Error| tr!("That is not a macro: {why}", why);
     let macros: Vec<Macro> =
         if text.starts_with('[') { serde_json::from_str(text).map_err(bad)? } else { vec![serde_json::from_str(text).map_err(bad)?] };
     if macros.is_empty() || macros.len() > 100 {
-        return Err("Paste 1 to 100 macros at a time".into());
+        return Err(tr!("Paste 1 to 100 macros at a time").into());
     }
     macros.iter().try_for_each(Macro::check)?;
     Ok(macros)
@@ -604,6 +690,29 @@ mod tests {
         // Times past the most each can be are turned down.
         let slow = Macro { name: "Slow".into(), steps: vec![Step::Image(Sight { glide: 2001, ..Sight::of("abc".into()) })], ..Macro::default() };
         assert!(slow.check().is_err());
+    }
+
+    #[test]
+    fn a_point_keeps_its_pixel_in_the_same_window_and_its_share_in_another() {
+        let spot = Spot::at(480, 270, 1920, 1080);
+        let step = Step::Point(spot.clone());
+        let text = serde_json::to_string(&step).unwrap();
+        assert_eq!(text, r#"{"point":{"x":480,"y":270,"w":1920,"h":1080,"click":true,"glide":100,"rest":120}}"#);
+        assert_eq!(serde_json::from_str::<Step>(&text).unwrap(), step);
+        // Written by hand with only where it is: it clicks, with the times a picture comes with.
+        assert_eq!(serde_json::from_str::<Step>(r#"{"point":{"x":480,"y":270,"w":1920,"h":1080}}"#).unwrap(), step);
+        assert_eq!((step.says(), Step::Point(Spot { click: false, ..spot.clone() }).says()), ("Click at 480, 270".into(), "Move to 480, 270".into()));
+        // The window where it was taken, moved; then one half the size, and one of another shape.
+        assert_eq!(spot.on([100, 50, 1920, 1080]), (580, 320));
+        assert_eq!(spot.on([0, 0, 960, 540]), (240, 135));
+        assert_eq!(spot.on([-1280, 0, 1280, 1024]), (-960, 256));
+        let with = |spot: Spot| Macro { name: "Point".into(), steps: vec![Step::Point(spot)], ..Macro::default() }.check();
+        assert!(with(spot.clone()).is_ok());
+        // Not taken yet, outside its own window, a window no screen has, and slower than a pointer may be.
+        for bad in [Spot::at(0, 0, 0, 0), Spot::at(1920, 0, 1920, 1080), Spot::at(-1, 5, 1920, 1080), Spot::at(5, 5, 20_000, 1080)] {
+            assert!(with(bad.clone()).is_err(), "{bad:?}");
+        }
+        assert!(with(Spot { rest: 2001, ..spot }).is_err());
     }
 
     #[test]

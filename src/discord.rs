@@ -1,6 +1,7 @@
 //! Shows Lore on the player's Discord profile. The Discord app listens on a local pipe; Lore says who it is and
 //! then what to show. Nothing goes over the network from here, and with Discord closed nothing happens at all.
 
+use crate::lang::tr;
 use serde_json::{Value, json};
 use std::io::{self, Read, Write};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -107,9 +108,9 @@ fn send(pipe: &mut Pipe, kind: u32, body: &Value) -> io::Result<Value> {
 fn activity((on, all): Count, since: u64) -> Value {
     const HOME: &str = "https://github.com/PirxcyFinal/Lore";
     let details = match (on, all) {
-        (0, _) => "No macros on".to_owned(),
-        (1, 1) => "1 macro on".to_owned(),
-        _ => format!("{on} of {all} macros on"),
+        (0, _) => tr!("No macros on").to_owned(),
+        (1, 1) => tr!("1 macro on").to_owned(),
+        _ => tr!("{on} of {all} macros on", on, all),
     };
     json!({
         "cmd": "SET_ACTIVITY",
